@@ -1,6 +1,8 @@
 package cmd
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -234,6 +236,21 @@ func hostKeyPaths(p *profile.Profile) []string {
 	return paths
 }
 
+func parseHostKey(keyData []byte) ([]age.Identity, error) {
+	id, sshErr := agessh.ParseIdentity(keyData)
+	if sshErr == nil {
+		return []age.Identity{id}, nil
+	}
+	ids, ageErr := age.ParseIdentities(bytes.NewReader(keyData))
+	if ageErr == nil && len(ids) > 0 {
+		return ids, nil
+	}
+	if ageErr == nil {
+		ageErr = errors.New("no identities found")
+	}
+	return nil, fmt.Errorf("ssh: %w; age: %w", sshErr, ageErr)
+}
+
 func hostKeyIdentities(p *profile.Profile) []age.Identity {
 	var idents []age.Identity
 	for _, hk := range p.HostKeys {
@@ -242,12 +259,12 @@ func hostKeyIdentities(p *profile.Profile) []age.Identity {
 			slog.Warn("reading host key", "path", hk.Path, "error", err)
 			continue
 		}
-		id, err := agessh.ParseIdentity(keyData)
+		ids, err := parseHostKey(keyData)
 		if err != nil {
 			slog.Warn("parsing host key identity", "path", hk.Path, "error", err)
 			continue
 		}
-		idents = append(idents, id)
+		idents = append(idents, ids...)
 	}
 	return idents
 }

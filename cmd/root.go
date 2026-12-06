@@ -93,6 +93,9 @@ func parseRecipient(s string, ui *plugin.ClientUI) (age.Recipient, error) {
 	if strings.HasPrefix(s, "ssh-") {
 		return agessh.ParseRecipient(s)
 	}
+	if strings.HasPrefix(s, "age1pq1") {
+		return age.ParseHybridRecipient(s)
+	}
 	if strings.HasPrefix(s, "age1") && strings.Count(s, "1") > 1 {
 		return plugin.NewRecipient(s, ui)
 	}

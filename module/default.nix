@@ -178,7 +178,7 @@ in
       example = literalExpression "./secrets/host1.pub";
       description = ''
         str or path containing the host public key that secrets are sealed to.
-        e.g. "ssh-ed25519 AAAAC3Nz..." or "age1qyqsz..."
+        e.g. "ssh-ed25519 AAAAC3Nz...", "age1qyqsz...", or "age1pq1..."
       '';
     };
 
@@ -187,8 +187,9 @@ in
       default = config.services.openssh.hostKeys;
       defaultText = literalExpression "config.services.openssh.hostKeys";
       description = ''
-        Host private SSH keys tried when decrypting at activation time.
-        Only the `path` attribute of each entry is read.
+        Host private keys (SSH or native age, e.g. `/var/lib/kix/host.key`)
+        tried when decrypting at activation time. Only the `path` attribute
+        of each entry is read.
       '';
     };
 

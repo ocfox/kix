@@ -343,3 +343,20 @@ func TestIdentityRecipientRejectsUnknown(t *testing.T) {
 		t.Error("an identity kix cannot derive a recipient from was accepted")
 	}
 }
+
+// age1pq1... contains two '1's like a plugin recipient, so parseRecipient must
+// check it before plugin.NewRecipient.
+func TestParseRecipientHybrid(t *testing.T) {
+	id, err := age.GenerateHybridIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r, err := parseRecipient(id.Recipient().String()+"\n", nil)
+	if err != nil {
+		t.Fatalf("parseRecipient(hybrid): %v", err)
+	}
+	if _, ok := r.(*age.HybridRecipient); !ok {
+		t.Fatalf("got recipient type %T, want *age.HybridRecipient", r)
+	}
+}
