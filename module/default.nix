@@ -371,9 +371,23 @@ in
       # Gates the build without entering the system closure.
       system.checks = [ checkSealed ];
 
+      # Ordered before sysinit.target so boot-time consumers (even those without
+      # an explicit dependency on kix-activate) never race against decryption.
+      # Wired into sysinit-reactivation.target as well so switch-to-configuration
+      # finishes deploying changed or newly added secrets before starting or
+      # reloading consumers.
       systemd.services.kix-activate = {
         wantedBy = [ "sysinit.target" ];
-        after = [ "systemd-sysusers.service" ];
+        requiredBy = [ "sysinit-reactivation.target" ];
+        after = [
+          "local-fs.target"
+          "systemd-sysusers.service"
+          "userborn.service"
+        ];
+        before = [
+          "sysinit.target"
+          "sysinit-reactivation.target"
+        ];
         unitConfig.DefaultDependencies = "no";
         serviceConfig = {
           Type = "oneshot";
@@ -391,9 +405,12 @@ in
           "systemd-sysusers.service"
           "userborn.service"
         ];
+        requiredBy = [ "sysinit-reactivation.target" ];
+        after = [ "systemd-remount-fs.service" ];
         before = [
           "systemd-sysusers.service"
           "userborn.service"
+          "sysinit-reactivation.target"
         ];
         unitConfig.DefaultDependencies = "no";
         serviceConfig = {

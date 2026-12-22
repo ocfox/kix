@@ -58,6 +58,20 @@ in
         mode = "0600";
       };
 
+      # A plain service with no explicit dependency on kix-activate: it must
+      # still find its secret already deployed on boot via sysinit.target.
+      systemd.services.kix-consumer = {
+        wantedBy = [ "multi-user.target" ];
+        unitConfig.ConditionPathExists = config.kix.secrets.test.path;
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+          User = "kixtest";
+          Group = "kixtest";
+          ExecStart = "${pkgs.coreutils}/bin/cat ${config.kix.secrets.test.path}";
+        };
+      };
+
       kix = {
         internal.cacheRoot = "${sealedCache}";
         inherit hostPubkey;
@@ -85,6 +99,25 @@ in
 
   testScript = ''
     machine.wait_for_unit("kix-activate.service")
+    machine.wait_for_unit("multi-user.target")
+
+    # Consumers must not need explicit after/wants on kix-activate.service.
+    machine.succeed("systemctl is-active kix-consumer.service")
+
+    # Verify the ordering contract directly so regressions surface even when a
+    # VM boot happens to win the race. This node uses userborn, which aliases
+    # systemd-sysusers.service, so systemd reports the canonical unit name.
+    before_activate = machine.succeed("systemctl show -p Before --value kix-activate.service").split()
+    for unit in ("sysinit.target", "sysinit-reactivation.target"):
+        assert unit in before_activate, f"missing {unit} in Before={before_activate}"
+    after_activate = machine.succeed("systemctl show -p After --value kix-activate.service").split()
+    for unit in ("local-fs.target", "userborn.service"):
+        assert unit in after_activate, f"missing {unit} in After={after_activate}"
+    before_early = machine.succeed("systemctl show -p Before --value kix-activate-before-user.service").split()
+    for unit in ("userborn.service", "sysinit-reactivation.target"):
+        assert unit in before_early, f"missing {unit} in early Before={before_early}"
+    after_early = machine.succeed("systemctl show -p After --value kix-activate-before-user.service").split()
+    assert "systemd-remount-fs.service" in after_early, f"missing systemd-remount-fs.service in early After={after_early}"
 
     machine.succeed("test -f /run/kix/test")
     assert machine.succeed("cat /run/kix/test") == "${payload}"
