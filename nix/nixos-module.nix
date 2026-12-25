@@ -2,6 +2,7 @@
   config,
   pkgs,
   lib,
+  utils,
   ...
 }:
 let
@@ -431,6 +432,8 @@ in
         pkgs.runCommandLocal "kix-seal-check-${config.networking.hostName}" { }
           "${lib.getExe cfg.package} check --profile ${cfg.internal.adminProfileFile} > $out";
 
+      hasBeforeUserborn = lib.any (s: s.beforeUserborn) (lib.attrValues materializedSecrets);
+
       earlyUserTargets =
         lib.optionals config.services.userborn.enable [ "userborn.service" ]
         ++ lib.optionals config.systemd.sysusers.enable [ "systemd-sysusers.service" ];
@@ -438,6 +441,8 @@ in
       # Ordered before sysinit.target & sysinit-reactivation.target so upstream
       # consumers never need manual requires/after boilerplate on file units.
       # Only generated for secrets that explicitly set `materialize = true`.
+      # `beforeUserborn` secrets drop `local-fs.target` because userborn runs
+      # before `systemd-tmpfiles-setup-dev.service` -> `local-fs-pre.target`.
       fileServices = lib.mapAttrs' (
         id: s:
         lib.nameValuePair "kix-file-${id}" {
@@ -450,8 +455,8 @@ in
           wants = [ "kix.socket" ];
           after = [
             "kix.socket"
-            "local-fs.target"
           ]
+          ++ lib.optional (!s.beforeUserborn) "local-fs.target"
           ++ lib.optionals (s.owner != "root" || s.group != "root") [
             "systemd-sysusers.service"
             "userborn.service"
@@ -552,7 +557,12 @@ in
         description = "kix per-secret AF_UNIX credential sockets";
         wantedBy = [ "sysinit.target" ];
         requiredBy = [ "sysinit-reactivation.target" ];
-        after = [ "local-fs.target" ];
+        # Wait for the materialized tmpfs mount when enabled so systemd creates
+        # the shared parent dir (e.g. /run/kix) with traversable mode instead
+        # of socketConfig.DirectoryMode = "0700".
+        after =
+          lib.optional (!hasBeforeUserborn) "local-fs.target"
+          ++ lib.optional hasMaterialized "${utils.escapeSystemdPath cfg.filesDir}.mount";
         before = [
           "sysinit.target"
           "sysinit-reactivation.target"
@@ -568,6 +578,8 @@ in
         };
       };
 
+      # `beforeUserborn` secrets run before `systemd-tmpfiles-setup-dev.service`,
+      # so `kix.service` must avoid `PrivateTmp` (which pulls in tmp/local-fs).
       systemd.services = {
         kix = {
           enable = hasAnySecrets;
@@ -584,7 +596,7 @@ in
 
             # Hardening: only reads hostKeys and serves inherited AF_UNIX sockets.
             NoNewPrivileges = true;
-            PrivateTmp = true;
+            PrivateTmp = !hasBeforeUserborn;
             PrivateNetwork = true;
             ProtectSystem = "strict";
             ProtectHome = true;
