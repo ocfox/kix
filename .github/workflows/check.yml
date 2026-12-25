@@ -4,6 +4,10 @@ on:
   push:
     branches: [master]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -12,10 +16,11 @@ concurrency:
 jobs:
   flake-check:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       # checks.nixos boots a VM. Without access to /dev/kvm qemu falls back to
       # software emulation, which is slow enough to be worth avoiding.
@@ -26,7 +31,8 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
 
-      - uses: DeterminateSystems/nix-installer-action@v22
+      - uses: DeterminateSystems/nix-installer-action@v23
+      - uses: DeterminateSystems/magic-nix-cache-action@v15
 
-      # Covers the package build (which runs go test), treefmt, and the VM test.
+      # Covers package build (cargo test), treefmt, eval/pin/rotate checks, and the VM test.
       - run: nix flake check --print-build-logs
