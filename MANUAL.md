@@ -90,6 +90,7 @@ Secret IDs must match `[A-Za-z0-9._-]+` and keep `${kix.socketDir}/${id}` under 
 | :--- | :--- | :--- |
 | `file` | `<secretsDir>/<id>.age` | Source `.age` file (files outside the flake are read but never rewritten). |
 | `materialize` | `false` | Opt into materializing onto `filesDir` before `sysinit.target` (no consumer wiring needed). |
+| `beforeUserborn` | `false` | Order a `root:root` materialized secret before `userborn.service` / `systemd-sysusers.service` (e.g. `hashedPasswordFile`). |
 | `name` | `<id>` | Filename under `filesDir` when `materialize = true`. |
 | `owner` | `"root"` | Owner user when `materialize = true`. |
 | `group` | owner's primary group or `"root"` | Owner group when `materialize = true`. |
@@ -114,7 +115,7 @@ systemd.services.concord = {
 
 ### Materialized file bridge (`materialize = true`)
 
-Use only for upstream NixOS modules that cannot read `LoadCredential=` sockets (`EnvironmentFile=`, `passwordFile`, `privateKeyFile`). Materialized units run before `sysinit.target` and `sysinit-reactivation.target`, so consumers need no extra `requires`/`after` lines:
+Use only for upstream NixOS modules that cannot read `LoadCredential=` sockets (`EnvironmentFile=`, `passwordFile`, `privateKeyFile`). Materialized units run before `sysinit.target` and `sysinit-reactivation.target`, so consumers need no extra `requires`/`after` lines. For `users.users.<name>.hashedPasswordFile` (consumed before `sysinit.target`), also set `beforeUserborn = true;` (requires `owner = "root"` / `group = "root"`):
 
 ```nix
 kix.secrets.cf-dns = {

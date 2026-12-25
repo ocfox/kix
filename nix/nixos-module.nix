@@ -172,6 +172,16 @@ let
         '';
       };
 
+      beforeUserborn = mkOption {
+        type = types.bool;
+        default = false;
+        description = ''
+          Order this materialized secret before `userborn.service` and
+          `systemd-sysusers.service` (for `users.users.<name>.hashedPasswordFile`).
+          Requires `materialize = true` and `owner = "root"` / `group = "root"`.
+        '';
+      };
+
       socket = mkOption {
         type = types.str;
         readOnly = true;
@@ -421,6 +431,10 @@ in
         pkgs.runCommandLocal "kix-seal-check-${config.networking.hostName}" { }
           "${lib.getExe cfg.package} check --profile ${cfg.internal.adminProfileFile} > $out";
 
+      earlyUserTargets =
+        lib.optionals config.services.userborn.enable [ "userborn.service" ]
+        ++ lib.optionals config.systemd.sysusers.enable [ "systemd-sysusers.service" ];
+
       # Ordered before sysinit.target & sysinit-reactivation.target so upstream
       # consumers never need manual requires/after boilerplate on file units.
       # Only generated for secrets that explicitly set `materialize = true`.
@@ -429,7 +443,10 @@ in
         lib.nameValuePair "kix-file-${id}" {
           description = "Materialize kix secret ${id} onto noswap tmpfs";
           wantedBy = [ "sysinit.target" ];
-          requiredBy = [ "sysinit-reactivation.target" ];
+          requiredBy = [
+            "sysinit-reactivation.target"
+          ]
+          ++ lib.optionals s.beforeUserborn earlyUserTargets;
           wants = [ "kix.socket" ];
           after = [
             "kix.socket"
@@ -442,6 +459,10 @@ in
           before = [
             "sysinit.target"
             "sysinit-reactivation.target"
+          ]
+          ++ lib.optionals s.beforeUserborn [
+            "userborn.service"
+            "systemd-sysusers.service"
           ];
           unitConfig = {
             DefaultDependencies = "no";
@@ -472,6 +493,10 @@ in
       invalidSecretIds = lib.filter (
         id: builtins.match "[A-Za-z0-9._-]+" id == null || lib.stringLength "${cfg.socketDir}/${id}" >= 108
       ) allSecretIds;
+
+      invalidBeforeUserborn = lib.filterAttrs (
+        _: s: s.beforeUserborn && (!s.materialize || s.owner != "root" || s.group != "root")
+      ) cfg.secrets;
     in
     {
       assertions =
@@ -482,6 +507,13 @@ in
             "${cfg.socketDir}/${id}" shorter than 108 bytes (AF_UNIX sun_path limit).
           '';
         }) invalidSecretIds
+        ++ map (id: {
+          assertion = false;
+          message = ''
+            `kix.secrets.${id}.beforeUserborn = true` requires `materialize = true`
+            and `owner = "root"` / `group = "root"` (to avoid a cycle with userborn/sysusers).
+          '';
+        }) (lib.attrNames invalidBeforeUserborn)
         ++ lib.optional hasNonRootMaterialized {
           assertion = config.systemd.sysusers.enable || config.services.userborn.enable;
           message = "Non-root `materialize = true` kix secrets require `systemd.sysusers` or `services.userborn`.";
