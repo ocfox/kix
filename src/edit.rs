@@ -77,6 +77,14 @@ pub fn run_edit(opts: EditOptions<'_>) -> Result<()> {
         return Ok(());
     }
 
+    // Catch mismatched recipient labels (e.g. mixing age1pq1... with a classic
+    // plugin recipient) before launching the editor.
+    if recips.len() > 1 {
+        encrypt_age(b"", &recips).context(
+            "recipient label check failed (all recipients on a source .age file must share the same label set)",
+        )?;
+    }
+
     let tmp_dir = plaintext_dir();
     let mut tmp = match &tmp_dir {
         Some(dir) => Builder::new().prefix("kix-edit-").tempfile_in(dir),
