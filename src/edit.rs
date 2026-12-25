@@ -105,7 +105,10 @@ pub fn run_edit(opts: EditOptions<'_>) -> Result<()> {
         (false, String::new())
     };
 
-    let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vim".to_owned());
+    let editor = ["VISUAL", "EDITOR"]
+        .into_iter()
+        .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
+        .unwrap_or_else(|| "vim".to_owned());
     let status = Command::new(&editor)
         .arg(&tmp_path)
         .status()

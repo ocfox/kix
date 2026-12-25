@@ -131,7 +131,7 @@ Global flag: `--non-interactive` fails immediately instead of prompting for PINs
 
 - **`kix-edit <name|path> [--stdin] [--seal] [-i identity] [-r recipient]...`**
   - Bare names resolve to `<secretsDir>/<name>.age`.
-  - Without `--stdin`, decrypts into `$XDG_RUNTIME_DIR` or `/dev/shm` and opens `$EDITOR`.
+  - Without `--stdin`, decrypts into `$XDG_RUNTIME_DIR` or `/dev/shm` and opens `$VISUAL` (falling back to `$EDITOR`, then `vim`).
   - With `--stdin`, reads plaintext directly into `Zeroizing<Vec<u8>>` and writes atomically (no editor or temp file).
   - With `--seal`, invokes `nix run .#kix-seal` after saving.
 - **`kix-seal [--host <name>]... [--old-identity <path>]`**
