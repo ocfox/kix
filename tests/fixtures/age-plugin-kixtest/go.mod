@@ -1,4 +1,4 @@
-module github.com/ocfox/kix
+module age-plugin-kixtest
 
 go 1.26.2
 

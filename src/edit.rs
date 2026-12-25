@@ -1,0 +1,152 @@
+use std::fs::{self, Permissions};
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context, Result, bail};
+use rustix::fs::statfs;
+use tempfile::{Builder, NamedTempFile};
+use zeroize::Zeroizing;
+
+use crate::config::Manifest;
+use crate::crypto::{
+    KixCallbacks, blake2b_hex, decrypt_age, encrypt_age, parse_recipient,
+    parse_single_identity_file,
+};
+
+const TMPFS_MAGIC: i64 = 0x0102_1994;
+const RAMFS_MAGIC: i64 = 0x8584_58f6u32 as i64;
+
+pub fn run_edit(
+    file: &str,
+    manifest_path: Option<&str>,
+    identity_override: Option<&str>,
+    recipient_overrides: Option<Vec<String>>,
+) -> Result<()> {
+    let callbacks = KixCallbacks::new();
+    let mut identity_path = identity_override.map(str::to_owned);
+    let mut extra_recipients = recipient_overrides;
+
+    if let Some(mp) = manifest_path {
+        let m = Manifest::load(mp)?;
+        if identity_path.as_deref().unwrap_or("").is_empty() {
+            identity_path = Some(m.identity);
+        }
+        if extra_recipients.is_none() {
+            extra_recipients = Some(m.extra_recipients);
+        }
+    }
+
+    let identity_path = identity_path
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("no identity: pass --identity or --manifest"))?;
+
+    let master = parse_single_identity_file(&identity_path, callbacks.clone())
+        .context("parsing identity")?;
+    let mut recips = vec![master.to_age_recipient(callbacks.clone())?];
+    for r in extra_recipients.unwrap_or_default() {
+        recips.push(parse_recipient(&r, callbacks.clone())?);
+    }
+
+    let target = Path::new(file);
+    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).with_context(|| format!("creating directory for {file:?}"))?;
+    }
+
+    let tmp_dir = plaintext_dir();
+    let mut tmp = match &tmp_dir {
+        Some(dir) => Builder::new().prefix("kix-edit-").tempfile_in(dir),
+        None => Builder::new().prefix("kix-edit-").tempfile(),
+    }
+    .context("creating temporary plaintext file")?;
+    let tmp_path = tmp.path().to_path_buf();
+
+    let (existing, pre_hash) = if target.exists() {
+        let ct = fs::read(target).with_context(|| format!("reading {file:?}"))?;
+        let id = master.to_age_identity(callbacks)?;
+        let plain = decrypt_age(&ct, &[id]).with_context(|| format!("decrypting {file:?}"))?;
+        let hash = blake2b_hex(&plain);
+        tmp.write_all(&plain).context("writing temp plaintext")?;
+        tmp.flush().context("flushing temp plaintext")?;
+        (true, hash)
+    } else {
+        (false, String::new())
+    };
+
+    let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vim".to_owned());
+    let status = Command::new(&editor)
+        .arg(&tmp_path)
+        .status()
+        .with_context(|| format!("launching editor {editor:?}"))?;
+    if !status.success() {
+        bail!("editor {editor:?} exited with status {status}");
+    }
+
+    let edited = Zeroizing::new(fs::read(&tmp_path).context("reading edited plaintext")?);
+    drop(tmp);
+
+    if !existing && edited.is_empty() {
+        eprintln!("kix: no content written, nothing to do");
+        return Ok(());
+    }
+    if existing && blake2b_hex(&edited) == pre_hash {
+        eprintln!("kix: file unchanged");
+        return Ok(());
+    }
+
+    let encrypted = encrypt_age(&edited, &recips).context("encrypting secret")?;
+    write_file_atomic(target, &encrypted, 0o644)?;
+
+    if existing {
+        eprintln!("kix: edited and re-encrypted {file}");
+    } else {
+        eprintln!("kix: created encrypted file {file}");
+    }
+    Ok(())
+}
+
+pub fn write_file_atomic(path: &Path, data: &[u8], mode: u32) -> Result<()> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut tmp = NamedTempFile::new_in(dir)
+        .with_context(|| format!("creating temp file next to {:?}", path))?;
+    tmp.write_all(data)
+        .with_context(|| format!("writing temp file for {:?}", path))?;
+    tmp.as_file()
+        .set_permissions(Permissions::from_mode(mode))
+        .with_context(|| format!("chmod temp file for {:?}", path))?;
+    tmp.as_file()
+        .sync_all()
+        .with_context(|| format!("syncing temp file for {:?}", path))?;
+    tmp.persist(path)
+        .map_err(|e| e.error)
+        .with_context(|| format!("replacing {:?}", path))?;
+    Ok(())
+}
+
+fn plaintext_dir() -> Option<PathBuf> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    for candidate in [runtime, Some(PathBuf::from("/dev/shm"))]
+        .into_iter()
+        .flatten()
+    {
+        if memory_backed(&candidate) {
+            return Some(candidate);
+        }
+    }
+    eprintln!(
+        "kix: warning: no memory-backed directory for plaintext ($XDG_RUNTIME_DIR, /dev/shm), falling back to disk temp dir"
+    );
+    None
+}
+
+fn memory_backed(path: &Path) -> bool {
+    let Ok(st) = statfs(path) else {
+        return false;
+    };
+    let fs_type = st.f_type;
+    fs_type == TMPFS_MAGIC || fs_type == RAMFS_MAGIC
+}

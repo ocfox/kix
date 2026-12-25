@@ -1,30 +1,32 @@
-# Seals a secret at build time, then boots a machine that deploys it.
-# ./fixtures holds throwaway keys, committed so they are readable at eval time.
+# Seals secrets at build time, then boots a NixOS machine running kix v2:
+# - Primary path: `kix-credd` serves 0600 AF_UNIX sockets consumed directly via
+#   systemd `LoadCredential=` (with `DynamicUser = true`, zero global plaintext).
+# - Non-root clients are rejected by socket permissions / SO_PEERCRED.
+# - Compatibility path: `legacyFile = true` materializes a secret via a
+#   per-secret `kix-file-<id>.service` onto a `tmpfs` mount with `noswap`.
 { lib, ... }:
 let
   hostPubkey = builtins.readFile ./fixtures/ssh_host_ed25519_key.pub;
   secretFile = ./fixtures/test.age;
-  earlyFile = ./fixtures/early.age;
+  legacySecretFile = ./fixtures/early.age;
   payload = "s3cr3t-payload";
-  earlyPayload = "early-payload";
+  legacyPayload = "early-payload";
 in
 {
-  name = "kix-deploy";
+  name = "kix-v2-credd";
 
   nodes.machine =
     { config, pkgs, ... }:
     let
       kix = config.kix.package;
 
-      # Hand-written rather than config.kix.profile: that depends on cacheRoot,
-      # which is what this produces.
       sealProfile = pkgs.writeText "seal-profile.json" (
         builtins.toJSON {
           hostName = "machine";
           inherit hostPubkey;
           secrets = {
-            test.file = secretFile;
-            early.file = earlyFile;
+            cred.file = secretFile;
+            legacy.file = legacySecretFile;
           };
         }
       );
@@ -58,17 +60,37 @@ in
         mode = "0600";
       };
 
-      # A plain service with no explicit dependency on kix-activate: it must
-      # still find its secret already deployed on boot via sysinit.target.
-      systemd.services.kix-consumer = {
+      environment.systemPackages = [ pkgs.python3 ];
+
+      # Primary modern consumer: DynamicUser + LoadCredential straight from the AF_UNIX socket.
+      systemd.services.kix-cred-consumer = {
         wantedBy = [ "multi-user.target" ];
-        unitConfig.ConditionPathExists = config.kix.secrets.test.path;
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+          DynamicUser = true;
+          LoadCredential = "secret:${config.kix.secrets.cred.socket}";
+          ExecStart = "${pkgs.writeShellScript "check-cred" ''
+            set -euo pipefail
+            test "$(cat "$CREDENTIALS_DIRECTORY/secret")" = "${payload}"
+          ''}";
+        };
+      };
+
+      # Legacy file consumer: explicitly opts into `legacyFile = true`.
+      systemd.services.kix-legacy-consumer = {
+        wantedBy = [ "multi-user.target" ];
+        requires = [ config.kix.secrets.legacy.fileUnit ];
+        after = [ config.kix.secrets.legacy.fileUnit ];
         serviceConfig = {
           Type = "oneshot";
           RemainAfterExit = true;
           User = "kixtest";
           Group = "kixtest";
-          ExecStart = "${pkgs.coreutils}/bin/cat ${config.kix.secrets.test.path}";
+          ExecStart = "${pkgs.writeShellScript "check-legacy" ''
+            set -euo pipefail
+            test "$(cat ${config.kix.secrets.legacy.path})" = "${legacyPayload}"
+          ''}";
         };
       };
 
@@ -82,91 +104,47 @@ in
           }
         ];
         secrets = {
-          test = {
+          cred = {
             file = secretFile;
+          };
+          legacy = {
+            file = legacySecretFile;
+            legacyFile = true;
             owner = "kixtest";
             mode = "0400";
-          };
-          # Mixed with an ordinary secret on purpose: each unit must deploy only
-          # its own set.
-          early = {
-            file = earlyFile;
-            beforeUserborn = true;
           };
         };
       };
     };
 
   testScript = ''
-    machine.wait_for_unit("kix-activate.service")
+    machine.wait_for_unit("kix-credd.service")
     machine.wait_for_unit("multi-user.target")
 
-    # Consumers must not need explicit after/wants on kix-activate.service.
-    machine.succeed("systemctl is-active kix-consumer.service")
+    # Both modern LoadCredential consumer and legacy file consumer must succeed.
+    machine.succeed("systemctl is-active kix-cred-consumer.service")
+    machine.succeed("systemctl is-active kix-legacy-consumer.service")
 
-    # Verify the ordering contract directly so regressions surface even when a
-    # VM boot happens to win the race. This node uses userborn, which aliases
-    # systemd-sysusers.service, so systemd reports the canonical unit name.
-    before_activate = machine.succeed("systemctl show -p Before --value kix-activate.service").split()
-    for unit in ("sysinit.target", "sysinit-reactivation.target"):
-        assert unit in before_activate, f"missing {unit} in Before={before_activate}"
-    after_activate = machine.succeed("systemctl show -p After --value kix-activate.service").split()
-    for unit in ("local-fs.target", "userborn.service"):
-        assert unit in after_activate, f"missing {unit} in After={after_activate}"
-    before_early = machine.succeed("systemctl show -p Before --value kix-activate-before-user.service").split()
-    for unit in ("userborn.service", "sysinit-reactivation.target"):
-        assert unit in before_early, f"missing {unit} in early Before={before_early}"
-    after_early = machine.succeed("systemctl show -p After --value kix-activate-before-user.service").split()
-    assert "systemd-remount-fs.service" in after_early, f"missing systemd-remount-fs.service in early After={after_early}"
+    # Verify socket permissions and zero global plaintext for primary secret.
+    assert machine.succeed("stat -c %U:%G:%a /run/kix/sock").strip() == "root:root:700"
+    assert machine.succeed("stat -c %U:%G:%a /run/kix/sock/cred").strip() == "root:root:600"
+    machine.succeed("test ! -e /run/kix/files/cred")
 
-    machine.succeed("test -f /run/kix/test")
-    assert machine.succeed("cat /run/kix/test") == "${payload}"
-
-    # The early unit ran before sysusers and deployed only its own secret; the
-    # ordinary one must not have been written into a tree that did not exist yet.
-    machine.succeed("systemctl is-active kix-activate-before-user.service")
-    assert machine.succeed("cat /run/kix-for-user/early") == "${earlyPayload}"
-    machine.succeed("test ! -e /run/kix-for-user/test")
-    machine.succeed("test ! -e /run/kix/early")
-
-    # group is the owner's primary group, i.e. the default, not set below.
-    assert machine.succeed("stat -c %U:%G:%a /run/kix/test").strip() == "kixtest:kixtest:400"
-
-    machine.succeed("test -L /run/kix")
-    machine.succeed("stat -f -c %T /run/kix.d | grep -q ramfs")
-
-    # A mount point that exists but has nothing mounted on it must be remounted,
-    # not silently used as a plain tmpfs directory under /run.
-    machine.succeed("umount /run/kix.d")
-    machine.succeed("test -d /run/kix.d")
-    assert "ramfs" not in machine.succeed("stat -f -c %T /run/kix.d")
-    machine.succeed("systemctl restart kix-activate.service")
-    machine.succeed("stat -f -c %T /run/kix.d | grep -q ramfs")
-    assert machine.succeed("cat /run/kix/test") == "${payload}"
-
-    # Restarting the unit repeatedly must keep /run/kix pointing at a usable
-    # generation. The ENOENT watcher is opportunistic: it cannot report a false
-    # positive, but the window it looks for is far too narrow for a shell loop
-    # to hit reliably, so it is not a regression test for the atomic swap --
-    # verified by confirming it still passes against the racy version.
-    machine.succeed("""
-      rm -f /tmp/enoent /tmp/stop
-      ( until test -e /tmp/stop; do cat /run/kix/test >/dev/null 2>&1 || touch /tmp/enoent; done ) &
-      reader=$!
-      for _ in 1 2 3; do systemctl restart kix-activate.service; done
-      touch /tmp/stop
-      wait $reader
-      test ! -e /tmp/enoent
-    """)
-
-    assert machine.succeed("cat /run/kix/test") == "${payload}"
-
-    # Old generations hold a full copy of every plaintext on ramfs, so exactly
-    # one must survive an activation no matter how many have been created.
-    generations = machine.succeed("ls /run/kix.d/normal | wc -l").strip()
-    assert generations == "1", f"{generations} generation directories left, want 1"
-    assert machine.succeed("readlink /run/kix") == machine.succeed(
-        "ls -d /run/kix.d/normal/*"
+    # Verify non-root user cannot connect to credential socket.
+    machine.fail(
+        "su -s /bin/sh kixtest -c \"python3 -c 'import socket; s=socket.socket(socket.AF_UNIX); s.connect(\\\"/run/kix/sock/cred\\\")'\""
     )
+
+    # Verify legacy file is materialized on a tmpfs mount with noswap (not unbounded ramfs).
+    mount_line = machine.succeed("grep ' /run/kix/files ' /proc/self/mountinfo")
+    assert " - tmpfs " in mount_line, f"expected tmpfs mount, got: {mount_line}"
+    assert "noswap" in mount_line, f"expected noswap option, got: {mount_line}"
+    assert machine.succeed("stat -c %U:%G:%a /run/kix/files/legacy").strip() == "kixtest:kixtest:400"
+    assert machine.succeed("cat /run/kix/files/legacy") == "${legacyPayload}"
+
+    # Verify kix-credd restarts cleanly and consumers still pull credentials.
+    machine.succeed("systemctl restart kix-credd.service")
+    machine.succeed("systemctl restart kix-cred-consumer.service")
+    machine.succeed("systemctl is-active kix-cred-consumer.service")
   '';
 }

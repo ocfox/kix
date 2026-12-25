@@ -1,38 +1,33 @@
 {
   lib,
-  buildGoModule,
+  rustPlatform,
+  pkg-config,
 }:
 
-let
-  version = "0.3.0";
-in
-buildGoModule {
+rustPlatform.buildRustPackage {
   pname = "kix";
-  inherit version;
+  version = "2.0.0";
 
   src = lib.fileset.toSource {
     root = ./.;
     fileset = lib.fileset.unions [
-      ./go.mod
-      ./go.sum
-      ./main.go
-      ./cmd
-      ./manifest
-      ./profile
-      ./secure
+      ./Cargo.toml
+      ./Cargo.lock
+      ./src
+      ./tests/fixtures/id.txt
+      ./tests/fixtures/test.age
+      ./tests/fixtures/ssh_host_ed25519_key
     ];
   };
 
-  vendorHash = "sha256-WEZhTcRl2tJLktBjjv7aFSpE0+LbkIS2MygB94Cb2vE=";
+  cargoLock.lockFile = ./Cargo.lock;
 
-  ldflags = [
-    "-s"
-    "-w"
-    "-X main.version=${version}"
+  nativeBuildInputs = [
+    pkg-config
   ];
 
   meta = {
-    description = "Secret manager for NixOS";
+    description = "Secret manager for NixOS built on age and systemd credentials";
     homepage = "https://github.com/ocfox/kix";
     license = lib.licenses.mit;
     mainProgram = "kix";

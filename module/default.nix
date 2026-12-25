@@ -1,6 +1,5 @@
 {
   config,
-  options,
   pkgs,
   lib,
   ...
@@ -14,44 +13,52 @@ let
     literalMD
     warn
     literalExpression
-    mkIf
     ;
 
   cfg = config.kix;
   users = config.users.users;
 
-  # Secrets deployed before sysusers get their own tree, because a separate
-  # unit deploys them at a point where the users owning the rest do not exist
-  # yet. Derived rather than configurable: it is never independently useful.
-  dirForUser = "${cfg.dir}-for-user";
+  # Cache filenames have the shape `<id>-<64-char blake2b-256 hex>`.
+  cacheEntries =
+    if cfg.internal.cacheRoot == null then { } else builtins.readDir cfg.internal.cacheInStore;
 
-  hasEarly = lib.any (s: s.beforeUserborn) (lib.attrValues cfg.secrets);
-
-  # Deployed filenames that more than one secret claims, by name. The two trees
-  # are separate directories, so a name is only contested within one of them.
-  duplicateNames =
+  digestFor =
+    id:
     let
-      claims = lib.groupBy (
-        id: "${lib.optionalString cfg.secrets.${id}.beforeUserborn "early:"}${cfg.secrets.${id}.name}"
-      ) (lib.attrNames cfg.secrets);
+      prefix = "${id}-";
+      matches = lib.filter (
+        name:
+        lib.hasPrefix prefix name && builtins.match "[0-9a-f]{64}" (lib.removePrefix prefix name) != null
+      ) (lib.attrNames cacheEntries);
+    in
+    if lib.length matches == 1 then lib.removePrefix prefix (builtins.head matches) else "";
+
+  # Duplicate filenames only collide on disk when materialized under filesDir.
+  # Credential sockets are keyed by attribute ID, so they are unique by construction.
+  duplicateFileNames =
+    let
+      materialized = lib.filterAttrs (_: s: s.legacyFile) cfg.secrets;
+      claims = lib.groupBy (id: materialized.${id}.name) (lib.attrNames materialized);
     in
     lib.filterAttrs (_: ids: lib.length ids > 1) claims;
 
-  # What a host is told about a secret. Deliberately nothing about where the
-  # source .age lives: see `internal.profile`.
+  hasNonRootLegacyFile = lib.any (s: s.legacyFile && (s.owner != "root" || s.group != "root")) (
+    lib.attrValues cfg.secrets
+  );
+
+  # Wire projection shipped to the host. Deliberately omits `file` and
+  # `sourcePath` so source ciphertexts and flake paths never enter the closure.
   hostSecret = s: {
     inherit (s)
       name
-      path
       mode
       owner
       group
-      beforeUserborn
+      legacyFile
       ;
+    path = lib.optionalString s.legacyFile s.path;
   };
 
-  # The same, plus the source, for the commands that run where the admin
-  # identity already is.
   adminSecret =
     s:
     let
@@ -61,26 +68,11 @@ let
     in
     hostSecret s
     // {
-      # Just this file, never the tree it sits in: a subpath of the flake
-      # source carries the whole source as its context.
-      #
-      # Narrowed here and not in the `file` option itself: `sourcePath` below
-      # reads the path as written, and a store path holding one file no longer
-      # says where in the flake it came from. A path outside the store is left
-      # alone, so pointing `file` there fails where it always did rather than
-      # during evaluation.
       file =
         if lib.hasPrefix builtins.storeDir f && builtins.pathExists f then
           builtins.path { path = f; }
         else
           f;
-
-      # Where `file` lives in the working tree, so seal can rewrite it when the
-      # recipient set changes. Anywhere in the flake will do, not just
-      # secretsDir: a path literal in the flake is a subpath of the flake
-      # source, so the working tree copy is the same name under the flake root.
-      # Null for a file that came from somewhere else -- another flake's
-      # secrets are someone else's to re-encrypt.
       sourcePath = if inFlake then lib.removePrefix prefix f else null;
     };
 
@@ -90,79 +82,112 @@ let
         type = types.str;
         default = submod.config._module.args.name;
         defaultText = literalExpression "the attribute name";
-        description = "Filename the secret is deployed under.";
+        description = "Filename used when `legacyFile = true`.";
       };
 
       file = mkOption {
         type = types.path;
         default =
           let
-            name = submod.config._module.args.name;
+            id = submod.config._module.args.name;
           in
           if cfg.internal.secretsDir == null then
             throw ''
-              kix: `flake.kix.secretsDir` is unset, so the .age file for secret ${name}
+              kix: `flake.kix.secretsDir` is unset, so the .age file for secret ${id}
               cannot be located. Import the module through `config.flake.kix.nixosModule`,
-              or set `kix.secrets.${name}.file` explicitly.
+              or set `kix.secrets.${id}.file` explicitly.
             ''
           else
-            # Deliberately not checked for existence here: a secret you have
-            # declared but not yet created is a legal intermediate state, and
-            # `check` reports it at build time. Asserting it during eval would
-            # break every command that reads the configuration, including the
-            # one that creates the file.
-            cfg.internal.secretsDir + "/${name}.age";
+            cfg.internal.secretsDir + "/${id}.age";
         defaultText = literalExpression "<flake.kix.secretsDir>/\${name}.age";
         description = "Age file the secret is loaded from.";
       };
 
-      beforeUserborn = mkOption {
+      legacyFile = mkOption {
         type = types.bool;
         default = false;
         description = ''
-          Deploy this secret before users are created, for secrets that are
-          needed by user creation itself. Such secrets can only be owned by
-          root, since no other user exists yet.
+          Materialize this secret to a file on a noswap tmpfs via a per-secret
+          `kix-file-<id>.service` unit. Enable only for upstream consumers that
+          cannot load credentials from an AF_UNIX socket via `LoadCredential=`.
         '';
+      };
+
+      socket = mkOption {
+        type = types.str;
+        readOnly = true;
+        default = "${cfg.socketDir}/${submod.config._module.args.name}";
+        description = ''
+          AF_UNIX credential socket path served by `kix-credd` (mode 0600 root:root).
+          Pass directly to systemd's `LoadCredential="<cred>:${submod.config.socket}"`.
+        '';
+      };
+
+      digest = mkOption {
+        type = types.str;
+        readOnly = true;
+        default = digestFor submod.config._module.args.name;
+        description = ''
+          Public BLAKE2b-256 hex digest of the sealed cache entry. Pass to
+          `systemd.services.<unit>.restartTriggers` so only affected units restart
+          when a secret changes.
+        '';
+      };
+
+      fileUnit = mkOption {
+        type = types.nullOr types.str;
+        readOnly = true;
+        default =
+          if submod.config.legacyFile then "kix-file-${submod.config._module.args.name}.service" else null;
+        description = "Systemd unit that materializes this secret when `legacyFile = true`.";
       };
 
       path = mkOption {
         type = types.str;
         readOnly = true;
         default =
-          if submod.config.beforeUserborn then
-            "${dirForUser}/${submod.config.name}"
+          let
+            id = submod.config._module.args.name;
+          in
+          if submod.config.legacyFile then
+            "${cfg.filesDir}/${submod.config.name}"
           else
-            "${cfg.dir}/${submod.config.name}";
-        defaultText = literalExpression ''"''${config.kix.dir}/''${name}"'';
-        description = ''
-          Where the decrypted secret can be read. Read-only: point consumers at
-          this rather than hardcoding a path.
-        '';
+            throw ''
+              kix: `kix.secrets.${id}.path` was read, but `legacyFile` is false.
+              Prefer `LoadCredential = "<name>:${submod.config.socket}"` (zero global plaintext).
+              If this consumer requires a filesystem path, set `kix.secrets.${id}.legacyFile = true;`.
+            '';
+        description = "Materialized secret path (requires `legacyFile = true`).";
       };
 
-      # Caught here rather than at activation, and capped at 0777 because
-      # setuid, setgid and sticky cannot survive the trip to the file.
       mode = mkOption {
         type = types.strMatching "0?[0-7]{3}";
         default = "0400";
-        description = "Permissions mode of the decrypted secret.";
+        description = "Permissions mode when `legacyFile = true`.";
       };
 
       owner = mkOption {
         type = types.str;
         default = "root";
-        description = "User of the decrypted secret.";
+        description = "Owner user when `legacyFile = true`.";
       };
 
       group = mkOption {
         type = types.str;
         default = users.${submod.config.owner}.group or "root";
         defaultText = literalExpression ''the owner's primary group, or "root"'';
-        description = "Group of the decrypted secret.";
+        description = "Owner group when `legacyFile = true`.";
       };
     };
   });
+
+  absoluteNoTrailingSlash =
+    types.addCheck types.str (s: lib.hasPrefix "/" s && !lib.hasSuffix "/" s)
+    // {
+      description = "absolute path without a trailing slash";
+    };
+
+  legacySecrets = lib.filterAttrs (_: s: s.legacyFile) cfg.secrets;
 in
 {
   options.kix = {
@@ -170,14 +195,14 @@ in
       type = types.package;
       default = pkgs.callPackage ../package.nix { };
       defaultText = literalMD "`kix` built from this flake's source with your own nixpkgs";
-      description = "The kix package used at build and activation time.";
+      description = "The kix package used at build and runtime.";
     };
 
     hostPubkey = mkOption {
       type = with types; coercedTo path (x: if isPath x then readFile x else x) str;
       example = literalExpression "./secrets/host1.pub";
       description = ''
-        str or path containing the host public key that secrets are sealed to.
+        Host public key that secrets are sealed to.
         e.g. "ssh-ed25519 AAAAC3Nz...", "age1qyqsz...", or "age1pq1..."
       '';
     };
@@ -187,31 +212,27 @@ in
       default = config.services.openssh.hostKeys;
       defaultText = literalExpression "config.services.openssh.hostKeys";
       description = ''
-        Host private keys (SSH or native age, e.g. `/var/lib/kix/host.key`)
-        tried when decrypting at activation time. Only the `path` attribute
-        of each entry is read.
+        Host private keys (SSH, native age, or plugin identity) tried lazily
+        when `kix-credd` serves a credential request.
       '';
     };
 
-    # `str`, not `path`: these are runtime paths on the target, and `path`
-    # would import the directory into the store.
-    dir = mkOption {
+    socketDir = mkOption {
+      type = absoluteNoTrailingSlash;
+      default = "/run/kix/sock";
+      description = "Directory holding per-secret 0600 AF_UNIX credential sockets.";
+    };
+
+    filesDir = mkOption {
+      type = absoluteNoTrailingSlash;
+      default = "/run/kix/files";
+      description = "noswap tmpfs mount point for secrets with `legacyFile = true`.";
+    };
+
+    filesTmpfsSize = mkOption {
       type = types.str;
-      default = "/run/kix";
-      description = ''
-        Directory the decrypted secrets are reachable under. Secrets deployed
-        before users exist use "''${dir}-for-user".
-      '';
-    };
-
-    mountPoint = mkOption {
-      # A trailing slash or a relative path here only fails later, inside
-      # mount(2), where the message says nothing about which option was wrong.
-      type = types.addCheck types.str (s: lib.hasPrefix "/" s && !lib.hasSuffix "/" s) // {
-        description = "absolute path without a trailing slash";
-      };
-      default = "/run/kix.d";
-      description = "Where the ramfs holding the decrypted secrets is mounted.";
+      default = "16M";
+      description = "Maximum size of the noswap tmpfs mounted at `kix.filesDir`.";
     };
 
     secrets = mkOption {
@@ -225,25 +246,18 @@ in
         internal = true;
         type = types.nullOr types.str;
         default = null;
-        description = "Set from `flake.kix.cache` by `flake.kix.nixosModule`.";
       };
 
       secretsDir = mkOption {
         internal = true;
         type = types.nullOr types.path;
         default = null;
-        description = "Set from `flake.kix.secretsDir` by `flake.kix.nixosModule`.";
       };
 
       flakeRoot = mkOption {
         internal = true;
         type = types.nullOr types.str;
         default = null;
-        description = ''
-          The flake source in the store, used to map a secret's `file` back to
-          the working tree copy that `seal` rewrites. Set by
-          `flake.kix.nixosModule`.
-        '';
       };
 
       cacheInStore = mkOption {
@@ -260,8 +274,6 @@ in
               Import the module through `config.flake.kix.nixosModule`.
             ''
           else if builtins.pathExists path then
-            # Imports just this host's subdirectory, so the derivation does not
-            # depend on the whole flake source.
             builtins.path { inherit path; }
           else
             warn ''
@@ -269,33 +281,19 @@ in
             '' pkgs.emptyDirectory;
       };
 
-      # The wire format read by the kix binary. An explicit projection, so
-      # adding an option above does not change it.
-      #
-      # This is the half that travels to the host, so it names no source .age
-      # file. Those are encrypted to the admin identity, which decrypts every
-      # secret on every host, and a host holds nothing that could read one:
-      # they would be along purely to name a cache entry, and would go wherever
-      # the system closure goes, a binary cache included.
       profile = mkOption {
         internal = true;
         readOnly = true;
         type = types.attrs;
         default = {
           hostName = config.networking.hostName;
-          inherit (cfg) hostPubkey dir mountPoint;
-          inherit dirForUser;
+          inherit (cfg) hostPubkey socketDir;
           inherit (cfg.internal) cacheInStore;
           hostKeys = map (k: { inherit (k) path; }) cfg.hostKeys;
           secrets = lib.mapAttrs (_: hostSecret) cfg.secrets;
         };
       };
 
-      # The same profile with the source .age files named, for the commands
-      # that run where the admin identity already is: `seal` on their machine
-      # and `check` on the builder. Never referenced by anything the host
-      # installs -- `system.checks` are build dependencies and stay out of the
-      # closure, which is the whole reason check may read these at all.
       adminProfile = mkOption {
         internal = true;
         readOnly = true;
@@ -329,95 +327,91 @@ in
     let
       profileFile = cfg.internal.profileFile;
 
-      # Fails the build if any secret is unsealed, rather than at boot. Runs
-      # cfg.package on the builder, so it does not survive cross-compilation.
-      #
-      # Reads the admin profile, and may: `system.checks` are build
-      # dependencies whose output nothing installs, so the source .age files
-      # this names never reach the host.
       checkSealed =
         pkgs.runCommandLocal "kix-seal-check-${config.networking.hostName}" { }
           "${lib.getExe cfg.package} check --profile ${cfg.internal.adminProfileFile} > $out";
+
+      fileServices = lib.mapAttrs' (
+        id: s:
+        lib.nameValuePair "kix-file-${id}" {
+          description = "Materialize kix secret ${id} onto noswap tmpfs";
+          wantedBy = [ "multi-user.target" ];
+          requires = [ "kix-credd.service" ];
+          after = [
+            "kix-credd.service"
+            "local-fs.target"
+          ]
+          ++ lib.optionals (s.owner != "root" || s.group != "root") [
+            "systemd-sysusers.service"
+            "userborn.service"
+          ];
+          restartTriggers = lib.optional (s.digest != "") s.digest;
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            ExecStart = lib.concatStringsSep " " [
+              (lib.getExe cfg.package)
+              "materialize"
+              "--socket"
+              (lib.escapeShellArg s.socket)
+              "--dest"
+              (lib.escapeShellArg s.path)
+              "--mount-point"
+              (lib.escapeShellArg cfg.filesDir)
+              "--size"
+              (lib.escapeShellArg cfg.filesTmpfsSize)
+              "--mode"
+              (lib.escapeShellArg s.mode)
+              "--owner"
+              (lib.escapeShellArg s.owner)
+              "--group"
+              (lib.escapeShellArg s.group)
+            ];
+          };
+        }
+      ) legacySecrets;
     in
     {
-      assertions = [
-        {
-          assertion =
-            options.systemd ? sysusers && (config.systemd.sysusers.enable || config.services.userborn.enable);
-          message = "kix requires `systemd.sysusers` or `services.userborn` to be enabled.";
+      assertions =
+        lib.optional hasNonRootLegacyFile {
+          assertion = config.systemd.sysusers.enable || config.services.userborn.enable;
+          message = "Non-root `legacyFile = true` kix secrets require `systemd.sysusers` or `services.userborn`.";
         }
-        {
-          assertion = lib.all (s: !s.beforeUserborn || s.owner == "root") (lib.attrValues cfg.secrets);
-          message = ''
-            A secret with `beforeUserborn = true` is deployed before users exist, so it
-            can only be owned by root.
-          '';
-        }
-      ]
-      ++
-        # Two secrets deployed under one filename are written in whichever order
-        # the map is walked, so the one that survives is not the same every
-        # time. Caught here rather than left to differ between activations.
-        map (dup: {
+        ++ map (dup: {
           assertion = false;
           message = ''
-            More than one kix secret is deployed as ${dup}: ${
-              lib.concatStringsSep ", " (duplicateNames.${dup})
+            More than one `legacyFile = true` kix secret is materialized as ${dup}: ${
+              lib.concatStringsSep ", " duplicateFileNames.${dup}
             }.
             Give them different `name`s, or one will overwrite the other.
           '';
-        }) (lib.attrNames duplicateNames);
+        }) (lib.attrNames duplicateFileNames);
 
-      # Gates the build without entering the system closure.
       system.checks = [ checkSealed ];
 
-      # Ordered before sysinit.target so boot-time consumers (even those without
-      # an explicit dependency on kix-activate) never race against decryption.
-      # Wired into sysinit-reactivation.target as well so switch-to-configuration
-      # finishes deploying changed or newly added secrets before starting or
-      # reloading consumers.
-      systemd.services.kix-activate = {
-        wantedBy = [ "sysinit.target" ];
-        requiredBy = [ "sysinit-reactivation.target" ];
-        after = [
-          "local-fs.target"
-          "systemd-sysusers.service"
-          "userborn.service"
-        ];
-        before = [
-          "sysinit.target"
-          "sysinit-reactivation.target"
-        ];
-        unitConfig.DefaultDependencies = "no";
-        serviceConfig = {
-          Type = "oneshot";
-          ExecStart = "${lib.getExe cfg.package} deploy --profile ${profileFile}";
-          RemainAfterExit = true;
-        };
-      };
-
-      # Both names on purpose: only one of the two units exists on any given
-      # host, and referring to an absent unit is a no-op. Naming only
-      # systemd-sysusers.service meant nothing pulled this in under userborn,
-      # so `beforeUserborn` secrets were silently never deployed there.
-      systemd.services.kix-activate-before-user = mkIf hasEarly {
-        wantedBy = [
-          "systemd-sysusers.service"
-          "userborn.service"
-        ];
-        requiredBy = [ "sysinit-reactivation.target" ];
-        after = [ "systemd-remount-fs.service" ];
-        before = [
-          "systemd-sysusers.service"
-          "userborn.service"
-          "sysinit-reactivation.target"
-        ];
-        unitConfig.DefaultDependencies = "no";
-        serviceConfig = {
-          Type = "oneshot";
-          ExecStart = "${lib.getExe cfg.package} deploy --profile ${profileFile} --early";
-          RemainAfterExit = true;
-        };
-      };
+      # Starts in ~2ms: binds 0600 AF_UNIX sockets and notifies READY=1 without
+      # reading host keys or decrypting anything until a unit connects.
+      systemd.services = lib.mkIf (cfg.secrets != { }) (
+        {
+          kix-credd = {
+            description = "kix per-secret AF_UNIX credential provider";
+            wantedBy = [ "sysinit.target" ];
+            requiredBy = [ "sysinit-reactivation.target" ];
+            after = [ "local-fs.target" ];
+            before = [
+              "sysinit.target"
+              "sysinit-reactivation.target"
+            ];
+            unitConfig.DefaultDependencies = "no";
+            serviceConfig = {
+              Type = "notify";
+              ExecStart = "${lib.getExe cfg.package} credd --profile ${profileFile}";
+              Restart = "on-failure";
+              RestartSec = "1s";
+            };
+          };
+        }
+        // fileServices
+      );
     };
 }

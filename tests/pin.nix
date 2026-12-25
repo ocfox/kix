@@ -13,17 +13,9 @@ let
     pname = "age-plugin-kixtest";
     version = "0";
 
-    src = lib.fileset.toSource {
-      root = ../.;
-      fileset = lib.fileset.unions [
-        ../go.mod
-        ../go.sum
-        ./fixtures/age-plugin-kixtest
-      ];
-    };
+    src = ./fixtures/age-plugin-kixtest;
 
     vendorHash = "sha256-6JBArN7ee+wSgk9MDs5L5yHDjoabkYexkCL4GFQ//Nc=";
-    subPackages = [ "tests/fixtures/age-plugin-kixtest" ];
   };
 
   hostPubkey = lib.removeSuffix "\n" (builtins.readFile ./fixtures/ssh_host_ed25519_key.pub);

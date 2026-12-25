@@ -1,5 +1,5 @@
 {
-  description = "kix — secret manager for NixOS";
+  description = "kix — secret manager for NixOS built on age and systemd credentials";
 
   inputs = {
     flake-parts.url = "github:hercules-ci/flake-parts";
@@ -46,17 +46,20 @@
 
             devShells.default = pkgs.mkShell {
               packages = with pkgs; [
-                go
-                gopls
-                golangci-lint
-                gotestsum
+                cargo
+                rustc
+                rust-analyzer
+                clippy
+                rustfmt
+                pkg-config
+                gcc
               ];
             };
 
             treefmt = {
               projectRootFile = "flake.nix";
               programs.nixfmt.enable = true;
-              programs.gofmt.enable = true;
+              programs.rustfmt.enable = true;
             };
 
             checks.evalModule = pkgs.callPackage ./tests/eval-module.nix {

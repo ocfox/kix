@@ -1,113 +1,95 @@
-# kix
+# kix (v2 — Rust)
 
-Experiment. A secret manager for NixOS built on `filippo.io/age`, with Yubikey
-plugin support.
+Modern, experimental secret manager for NixOS built on `age` (`age1pq1...`,
+plugins, and SSH host keys) and systemd `LoadCredential=` `AF_UNIX` sockets.
 
 Secrets live in your repository as `.age` files encrypted to **you**. `seal`
-re-encrypts each one to every **host's** public key, into a cache committed
-alongside the sources; at activation a host decrypts its own entries with its
-SSH host key. Your identity is only needed when secrets change.
+re-encrypts each one to every **host's** public key into a cache committed
+alongside the sources. At runtime `kix-credd` binds one `0600 root:root`
+`AF_UNIX` socket per secret under `/run/kix/sock/<id>` and decrypts lazily only
+when PID 1 connects to populate a service's private `$CREDENTIALS_DIRECTORY`.
 
-Requires [flake-parts](https://flake.parts), and `systemd.sysusers` or
-`services.userborn`.
+No global `kix-activate` barrier, no `beforeUserborn` dual tree, no unbounded
+`ramfs`, and deterministic zeroization via Rust `Zeroizing`.
+
+Requires [flake-parts](https://flake.parts) and Linux ≥ 6.4 (for `tmpfs`
+`noswap` when using `legacyFile = true`).
 
 ## Usage
 
-Create an identity, outside the flake:
+Create an identity outside the flake:
 
 ```
-age-keygen -o ~/.config/age/kix-identity.txt              # an age key
-age-keygen | age -p -o ~/.config/age/kix-identity.txt     # the same, behind a passphrase
-age-plugin-yubikey                                        # a Yubikey slot
+age-keygen -o ~/.config/age/kix-identity.txt              # PQ/X25519 age key
+age-keygen | age -p -o ~/.config/age/kix-identity.txt     # passphrase-protected
+age-plugin-yubikey                                        # YubiKey slot
 ```
 
-An OpenSSH private key you already have works too, ed25519 or RSA.
-
-Then in your flake, inside `mkFlake`:
+Configure in your flake inside `mkFlake`:
 
 ```nix
 {
   imports = [ inputs.kix.flakeModules.default ];
 
   flake.kix = {
-    identity = "/home/you/.config/age/kix-identity.txt";  # absolute, and a string
-    secretsDir = "./secrets";       # sources, relative to the flake root
-    cache = "./secrets/cache";      # sealed output, commit it
-    extraRecipients = [ ];          # further recipients for the sources
+    identity = "/home/you/.config/age/kix-identity.txt";  # absolute string
+    secretsDir = "./secrets";
+    cache = "./secrets/cache";
+    extraRecipients = [ ];
   };
 }
 ```
 
-A path literal like `./secrets/identity.txt` would be committed and land world
-readable in `/nix/store`, so kix refuses to evaluate on a bare age key inside
-the flake. A plugin identity is the exception, since `AGE-PLUGIN-*` only names
-a slot on a token:
-
-```nix
-flake.kix.identity = inputs.self + "/secrets/age-yubikey-identity-abcd1234.txt";
-```
-
-That identity is the only key that reads the sources, and the sealed copies
-cannot stand in for it: each one is encrypted to a single host, and a host can
-open nothing but its own. Lose the identity with `extraRecipients` empty and
-every secret has to be generated again. A second key belongs there — one
-identity file holds one identity, and kix refuses a file with more.
-
-In each host, import the pre-wired module — the bare `nixosModules.default`
-throws:
+In each host, import `config.flake.kix.nixosModule`:
 
 ```nix
 {
   imports = [ config.flake.kix.nixosModule ];
 
-  kix.hostPubkey = "ssh-ed25519 AAAAC3Nz...";  # /etc/ssh/ssh_host_ed25519_key.pub
-  kix.dir = "/run/kix";             # where decrypted secrets are readable
-  kix.mountPoint = "/run/kix.d";    # ramfs holding them
-  kix.hostKeys = config.services.openssh.hostKeys;
+  kix.hostPubkey = ./secrets/hosts/myhost.pub;
+  kix.hostKeys = [ { path = "/var/lib/kix/host.key"; } ];
 
-  kix.secrets.my-secret = {
-    owner = "nginx";                # default root
-    group = "nginx";                # default: the owner's primary group
-    mode = "0440";                  # default 0400
-    file = ./secrets/my-secret.age; # default <secretsDir>/<name>.age
-    name = "my-secret";             # default: the attribute name
-    beforeUserborn = false;         # deploy before users exist: root-only, under <dir>-for-user
-  };
+  kix.secrets.my-secret = { };
 }
 ```
 
-The defaults are `root` and `0400`, which a service running as its own user
-cannot read. A `file` from outside the flake is read but never rewritten.
-Consumers read `path`:
+### Primary path: `LoadCredential=` (zero global plaintext)
 
 ```nix
-services.foo.environmentFile = config.kix.secrets.my-secret.path;
+systemd.services.my-service = {
+  serviceConfig = {
+    DynamicUser = true;
+    LoadCredential = "config.yaml:${config.kix.secrets.my-secret.socket}";
+    ExecStart = "${pkgs.my-service}/bin/my-service -c %d/config.yaml";
+  };
+  restartTriggers = [ config.kix.secrets.my-secret.digest ];
+};
+```
+
+### Opt-in bridge: `legacyFile = true` (`tmpfs,noswap`)
+
+Only for upstream NixOS modules that cannot consume `AF_UNIX` sockets (e.g.
+`EnvironmentFile=`, `passwordFile`, `privateKeyFile`):
+
+```nix
+kix.secrets.cf-dns = {
+  legacyFile = true;
+  owner = "root";
+  mode = "0640";
+};
+
+systemd.services.my-acme = {
+  requires = [ config.kix.secrets.cf-dns.fileUnit ];
+  after = [ config.kix.secrets.cf-dns.fileUnit ];
+};
 ```
 
 ## Commands
 
-The flake module adds these to your own flake:
-
 ```
 nix run .#kix-edit -- secrets/my-secret.age   # create or edit a secret
 nix run .#kix-seal                            # re-encrypt for every host
-```
-
-`seal` reads the sources from your working tree. Sources and cache both have to
-be committed before `nixos-rebuild`, which fails via `system.checks` if
-anything is unsealed. `seal` re-encrypts every source when `extraRecipients`
-changes, and asks for the old key when `identity` does:
-
-```
 nix run .#kix-seal -- --old-identity /path/to/old-identity.txt
 ```
 
-## Where things live
-
-Sources and cache are both committed and both world readable in `/nix/store`.
-Plaintext only ever exists on ramfs under `kix.mountPoint`, and `edit` decrypts
-into `$XDG_RUNTIME_DIR` or `/dev/shm`. kix cannot stop your editor writing to
-disk: swap files, undo history and backups land wherever it puts them, and any
-of them can hold part of a secret.
-
-Thanks [vaultix](https://github.com/milieuim/vaultix).
+Thanks [vaultix](https://github.com/milieuim/vaultix) and [rage](https://github.com/str4d/rage).

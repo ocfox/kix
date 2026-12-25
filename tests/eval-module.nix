@@ -166,8 +166,8 @@ let
       name = "the profile a host installs names no source file";
       actual = lib.attrNames hostConfig.kix.internal.profile.secrets.inSecretsDir;
       expected = [
-        "beforeUserborn"
         "group"
+        "legacyFile"
         "mode"
         "name"
         "owner"
