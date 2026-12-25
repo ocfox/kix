@@ -11,9 +11,6 @@ pub struct Manifest {
     pub identity: String,
     pub cache: String,
     #[serde(default)]
-    #[allow(dead_code)]
-    pub secrets_dir: String,
-    #[serde(default)]
     pub extra_recipients: Vec<String>,
     #[serde(default)]
     pub profiles: Vec<String>,
@@ -37,14 +34,8 @@ pub struct Profile {
     pub host_keys: Vec<HostKey>,
     #[serde(default)]
     pub cache_in_store: String,
-    #[serde(default = "default_socket_dir")]
-    pub socket_dir: String,
     #[serde(default)]
     pub secrets: BTreeMap<String, Secret>,
-}
-
-fn default_socket_dir() -> String {
-    "/run/kix/sock".to_owned()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -61,23 +52,7 @@ pub struct Secret {
     #[serde(default)]
     pub source_path: Option<String>,
     #[serde(default)]
-    #[allow(dead_code)]
-    pub name: String,
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub mode: String,
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub owner: String,
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub group: String,
-    #[serde(default)]
-    #[allow(dead_code)]
     pub legacy_file: bool,
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub path: String,
 }
 
 impl Secret {

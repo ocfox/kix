@@ -1,75 +1,73 @@
-# kix (v2 — Rust)
+# kix
 
-Modern, experimental secret manager for NixOS built on `age` (`age1pq1...`,
-plugins, and SSH host keys) and systemd `LoadCredential=` `AF_UNIX` sockets.
+> Post-quantum secret manager for NixOS, built on `age` and systemd socket-activated credentials.
 
-Secrets live in your repository as `.age` files encrypted to **you**. `seal`
-re-encrypts each one to every **host's** public key into a cache committed
-alongside the sources. At runtime `kix-credd` binds one `0600 root:root`
-`AF_UNIX` socket per secret under `/run/kix/sock/<id>` and decrypts lazily only
-when PID 1 connects to populate a service's private `$CREDENTIALS_DIRECTORY`.
+Secrets live in your repository as `.age` files encrypted to **you**. `seal` re-encrypts each one to every **host's** key into a committed cache. At runtime `kix.socket` holds `0600` per-secret sockets under `/run/kix/sock/<id>`, and `kix.service` wakes lazily to stream plaintext straight into PID 1's `$CREDENTIALS_DIRECTORY` before exiting after 30s idle.
 
-No global `kix-activate` barrier, no `beforeUserborn` dual tree, no unbounded
-`ramfs`, and deterministic zeroization via Rust `Zeroizing`.
+No SSH or classic X25519 keys. No global `kix-activate` barrier, no `beforeUserborn` tree, no unbounded `ramfs`.
 
-Requires [flake-parts](https://flake.parts) and Linux ≥ 6.4 (for `tmpfs`
-`noswap` when using `legacyFile = true`).
+Requires [flake-parts](https://flake.parts), NixOS with systemd (≥ 250), and
+Linux ≥ 6.4 (for `tmpfs` `noswap` when using `legacyFile = true`). Non-root
+`legacyFile` secrets also require `systemd.sysusers` or `services.userborn`.
 
-## Usage
+## Setup
 
-Create an identity outside the flake:
+### 1. Keys
 
+```sh
+# Admin identity (keep outside the flake, or use a YubiKey plugin stub)
+age-keygen -pq -o ~/.config/age/kix-identity.txt
+age-keygen -pq | age -p -o ~/.config/age/kix-identity.txt
+age-plugin-yubikey
+
+# Host key on each machine (software PQ, or TPM2-bound)
+age-keygen -pq -o /var/lib/kix/host.key
+age-keygen -y /var/lib/kix/host.key > secrets/hosts/<host>.pub
+
+# Or with TPM2 (no PIN so headless boot never blocks)
+age-plugin-tpm --generate -o /var/lib/kix/host.key
+age-plugin-tpm --convert /var/lib/kix/host.key > secrets/hosts/<host>.pub
 ```
-age-keygen -o ~/.config/age/kix-identity.txt              # PQ/X25519 age key
-age-keygen | age -p -o ~/.config/age/kix-identity.txt     # passphrase-protected
-age-plugin-yubikey                                        # YubiKey slot
-```
 
-Configure in your flake inside `mkFlake`:
+### 2. Flake
 
 ```nix
 {
   imports = [ inputs.kix.flakeModules.default ];
 
   flake.kix = {
-    identity = "/home/you/.config/age/kix-identity.txt";  # absolute string
-    secretsDir = "./secrets";
-    cache = "./secrets/cache";
-    extraRecipients = [ ];
+    identity = "/home/you/.config/age/kix-identity.txt"; # absolute string, or plugin stub path
+    secretsDir = "./secrets";                            # source .age files
+    cache = "./secrets/cache";                           # sealed output (commit it)
+    extraRecipients = [ ];                               # backup recipients for sources
   };
 }
 ```
 
-In each host, import `config.flake.kix.nixosModule`:
+### 3. Host
 
 ```nix
 {
   imports = [ config.flake.kix.nixosModule ];
 
   kix.hostPubkey = ./secrets/hosts/myhost.pub;
-  kix.hostKeys = [ { path = "/var/lib/kix/host.key"; } ];
+  kix.hostKeys = [ { path = "/var/lib/kix/host.key"; } ]; # default
+  kix.plugins = [ ];                                      # e.g. [ pkgs.age-plugin-tpm ]
 
   kix.secrets.my-secret = { };
+
+  # Primary path: zero global plaintext, DynamicUser-friendly, auto restartTriggers
+  systemd.services.my-service = {
+    kixCredentials."config.yaml" = "my-secret";
+    serviceConfig = {
+      DynamicUser = true;
+      ExecStart = "${pkgs.my-service}/bin/my-service -c %d/config.yaml";
+    };
+  };
 }
 ```
 
-### Primary path: `LoadCredential=` (zero global plaintext)
-
-```nix
-systemd.services.my-service = {
-  serviceConfig = {
-    DynamicUser = true;
-    LoadCredential = "config.yaml:${config.kix.secrets.my-secret.socket}";
-    ExecStart = "${pkgs.my-service}/bin/my-service -c %d/config.yaml";
-  };
-  restartTriggers = [ config.kix.secrets.my-secret.digest ];
-};
-```
-
-### Opt-in bridge: `legacyFile = true` (`tmpfs,noswap`)
-
-Only for upstream NixOS modules that cannot consume `AF_UNIX` sockets (e.g.
-`EnvironmentFile=`, `passwordFile`, `privateKeyFile`):
+For upstream NixOS modules that only accept file paths (`EnvironmentFile`, `passwordFile`, `privateKeyFile`), opt into a declaratively mounted `tmpfs,noswap`:
 
 ```nix
 kix.secrets.cf-dns = {
@@ -86,10 +84,24 @@ systemd.services.my-acme = {
 
 ## Commands
 
-```
-nix run .#kix-edit -- secrets/my-secret.age   # create or edit a secret
-nix run .#kix-seal                            # re-encrypt for every host
-nix run .#kix-seal -- --old-identity /path/to/old-identity.txt
+```sh
+nix run .#kix-edit -- my-secret                        # edit <secretsDir>/my-secret.age
+nix run .#kix-edit -- my-secret --stdin < secret.txt   # write from stdin (no editor/temp file)
+nix run .#kix-edit -- my-secret --seal                 # edit, then run kix-seal
+nix run .#kix-seal                                     # re-encrypt for all hosts
+nix run .#kix-seal -- --host kumo                      # seal a single host
+nix run .#kix-seal -- --old-identity /path/to/old.txt  # rotate flake.kix.identity
+nix run .#kix-status                                   # read-only seal state (no keys needed)
+nix run .#kix-status -- --json                         # machine-readable output for agents/CI
 ```
 
-Thanks [vaultix](https://github.com/milieuim/vaultix) and [rage](https://github.com/str4d/rage).
+Pass `--non-interactive` to fail immediately instead of prompting in CI or agent runs.
+
+## Security notes
+
+- Commit both `secretsDir` and `cache`; `system.checks` fails builds if any declared secret is unsealed.
+- Plaintext only lives inside PID 1's `$CREDENTIALS_DIRECTORY` (or a `noswap` `tmpfs` for `legacyFile = true`).
+- `kix-edit` decrypts into `$XDG_RUNTIME_DIR` or `/dev/shm` when using `$EDITOR`; your editor's own swap/undo/backup files are outside kix's control.
+- Losing `flake.kix.identity` with `extraRecipients = [ ]` means every source secret must be regenerated; sealed host entries cannot recover the sources.
+
+MIT · Inspired by [vaultix](https://github.com/milieuim/vaultix) and [rage](https://github.com/str4d/rage).

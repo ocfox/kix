@@ -16,7 +16,7 @@
       { flake-parts-lib, ... }:
       let
         inherit (flake-parts-lib) importApply;
-        flakeModules.default = importApply ./flake-module.nix { kixSrc = ./.; };
+        flakeModules.default = importApply ./nix/flake-module.nix { kixSrc = ./.; };
       in
       {
         imports = [ inputs.treefmt-nix.flakeModule ];
@@ -35,13 +35,14 @@
           }:
           {
             packages = rec {
-              default = pkgs.callPackage ./package.nix { };
+              default = pkgs.callPackage ./nix/package.nix { };
               kix = default;
             };
 
             apps.default = {
               type = "app";
               program = lib.getExe self'.packages.default;
+              meta.description = "Secret manager for NixOS built on age and systemd credentials";
             };
 
             devShells.default = pkgs.mkShell {
@@ -76,11 +77,11 @@
           inherit flakeModules;
 
           overlays.default = final: _prev: {
-            kix = final.callPackage ./package.nix { };
+            kix = final.callPackage ./nix/package.nix { };
           };
 
           nixosModules = rec {
-            default = ./module;
+            default = ./nix/nixos-module.nix;
             kix = default;
           };
         };

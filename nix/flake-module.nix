@@ -123,7 +123,7 @@ in
               default =
                 { ... }:
                 {
-                  imports = [ (kixSrc + "/module") ];
+                  imports = [ (kixSrc + "/nix/nixos-module.nix") ];
                   kix.internal.cacheRoot = inStore cfg.cache;
                   kix.internal.secretsDir = inStore cfg.secretsDir;
                   kix.internal.flakeRoot = "${self}";
@@ -139,7 +139,7 @@ in
   config.perSystem =
     { pkgs, ... }:
     let
-      kix = pkgs.callPackage (kixSrc + "/package.nix") { };
+      kix = pkgs.callPackage (kixSrc + "/nix/package.nix") { };
 
       repoManifest = {
         inherit identity;
@@ -158,34 +158,68 @@ in
       editManifest = pkgs.writeText "kix-manifest.json" (builtins.toJSON repoManifest);
 
       # `flake.kix.cache` is relative to the flake root, not to $PWD.
+      enterFlake = ''
+        root="$(git rev-parse --show-toplevel)/${flakeSubdir}"
+        if [ ! -e "$root/flake.nix" ]; then
+          echo "kix: no flake.nix in $root" >&2
+          echo "kix: paths resolve against the flake this command was built from" >&2
+          exit 1
+        fi
+        cd "$root"
+      '';
+
       seal = pkgs.writeShellApplication {
         name = "kix-seal";
         runtimeInputs = [ pkgs.git ];
         text = ''
-          root="$(git rev-parse --show-toplevel)/${flakeSubdir}"
-          # Being in a git repository is not the same as being in this flake's
-          # repository, and seal writes to the paths it finds there.
-          if [ ! -e "$root/flake.nix" ]; then
-            echo "kix: no flake.nix in $root" >&2
-            echo "kix: seal resolves its paths against the flake it was built from" >&2
-            exit 1
-          fi
-          cd "$root"
+          ${enterFlake}
           exec ${lib.getExe kix} seal --manifest ${sealManifest} "$@"
         '';
       };
 
-      # No cd, unlike seal: edit's file argument stays relative to the caller.
+      status = pkgs.writeShellApplication {
+        name = "kix-status";
+        runtimeInputs = [ pkgs.git ];
+        text = ''
+          ${enterFlake}
+          exec ${lib.getExe kix} status --manifest ${sealManifest} "$@"
+        '';
+      };
+
+      # Resolves bare secret names in Rust via --secrets-dir when inside the git
+      # repo; supports piped stdin directly. Intercepts --seal to invoke kix-seal
+      # without forcing node evaluation on kix-edit itself.
       edit = pkgs.writeShellApplication {
         name = "kix-edit";
+        runtimeInputs = [ pkgs.git ];
         text = ''
-          exec ${lib.getExe kix} edit --manifest ${editManifest} "$@"
+          do_seal=0
+          args=()
+          for arg in "$@"; do
+            if [ "$arg" = "--seal" ]; then
+              do_seal=1
+            else
+              args+=("$arg")
+            fi
+          done
+
+          if root="$(git rev-parse --show-toplevel 2>/dev/null)"; then
+            root="$root/${flakeSubdir}"
+            args+=(--secrets-dir "$root/${lib.removePrefix "./" cfg.secretsDir}")
+          fi
+
+          ${lib.getExe kix} edit --manifest ${editManifest} "''${args[@]}"
+
+          if [ "$do_seal" -eq 1 ]; then
+            exec nix run .#kix-seal
+          fi
         '';
       };
     in
     {
       packages = {
         kix-seal = seal;
+        kix-status = status;
         kix-edit = edit;
       };
 
@@ -193,10 +227,17 @@ in
         kix-seal = {
           type = "app";
           program = lib.getExe seal;
+          meta.description = "Re-encrypt kix secrets for each host";
+        };
+        kix-status = {
+          type = "app";
+          program = lib.getExe status;
+          meta.description = "Inspect kix seal state (read-only, no keys needed)";
         };
         kix-edit = {
           type = "app";
           program = lib.getExe edit;
+          meta.description = "Create or edit an encrypted kix secret (supports piped stdin)";
         };
       };
     };

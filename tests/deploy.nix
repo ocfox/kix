@@ -1,19 +1,22 @@
-# Seals secrets at build time, then boots a NixOS machine running kix v2:
-# - Primary path: `kix-credd` serves 0600 AF_UNIX sockets consumed directly via
-#   systemd `LoadCredential=` (with `DynamicUser = true`, zero global plaintext).
+# Seals secrets at build time with post-quantum age keys, then boots a NixOS
+# machine running kix v2 with systemd socket activation:
+# - `kix.socket` owns 0600 AF_UNIX sockets; `kix.service` activates lazily on
+#   first credential fetch (and exits cleanly after idle timeout).
+# - Primary path: `systemd.services.<unit>.kixCredentials` (`DynamicUser = true`,
+#   zero global plaintext).
 # - Non-root clients are rejected by socket permissions / SO_PEERCRED.
-# - Compatibility path: `legacyFile = true` materializes a secret via a
-#   per-secret `kix-file-<id>.service` onto a `tmpfs` mount with `noswap`.
+# - Compatibility path: `legacyFile = true` materializes a secret onto the
+#   declaratively mounted `systemd.mounts` `tmpfs` with `noswap`.
 { lib, ... }:
 let
-  hostPubkey = builtins.readFile ./fixtures/ssh_host_ed25519_key.pub;
+  hostPubkey = lib.removeSuffix "\n" (builtins.readFile ./fixtures/host.pub);
   secretFile = ./fixtures/test.age;
   legacySecretFile = ./fixtures/early.age;
   payload = "s3cr3t-payload";
   legacyPayload = "early-payload";
 in
 {
-  name = "kix-v2-credd";
+  name = "kix-v2-socket";
 
   nodes.machine =
     { config, pkgs, ... }:
@@ -41,11 +44,11 @@ in
           "profiles": ["${sealProfile}"]
         }
         EOF
-        ${lib.getExe kix} seal --manifest manifest.json
+        ${lib.getExe kix} --non-interactive seal --manifest manifest.json
       '';
     in
     {
-      imports = [ ../module ];
+      imports = [ ../nix/nixos-module.nix ];
 
       services.userborn.enable = true;
 
@@ -55,21 +58,21 @@ in
       };
       users.groups.kixtest = { };
 
-      environment.etc."ssh/ssh_host_ed25519_key" = {
-        source = ./fixtures/ssh_host_ed25519_key;
+      environment.etc."kix/host.key" = {
+        source = ./fixtures/host.key;
         mode = "0600";
       };
 
       environment.systemPackages = [ pkgs.python3 ];
 
-      # Primary modern consumer: DynamicUser + LoadCredential straight from the AF_UNIX socket.
+      # Primary modern consumer: DynamicUser + kixCredentials syntax sugar.
       systemd.services.kix-cred-consumer = {
         wantedBy = [ "multi-user.target" ];
+        kixCredentials.secret = "cred";
         serviceConfig = {
           Type = "oneshot";
           RemainAfterExit = true;
           DynamicUser = true;
-          LoadCredential = "secret:${config.kix.secrets.cred.socket}";
           ExecStart = "${pkgs.writeShellScript "check-cred" ''
             set -euo pipefail
             test "$(cat "$CREDENTIALS_DIRECTORY/secret")" = "${payload}"
@@ -97,12 +100,7 @@ in
       kix = {
         internal.cacheRoot = "${sealedCache}";
         inherit hostPubkey;
-        hostKeys = [
-          {
-            path = "/etc/ssh/ssh_host_ed25519_key";
-            type = "ed25519";
-          }
-        ];
+        hostKeys = [ { path = "/etc/kix/host.key"; } ];
         secrets = {
           cred = {
             file = secretFile;
@@ -118,7 +116,7 @@ in
     };
 
   testScript = ''
-    machine.wait_for_unit("kix-credd.service")
+    machine.wait_for_unit("kix.socket")
     machine.wait_for_unit("multi-user.target")
 
     # Both modern LoadCredential consumer and legacy file consumer must succeed.
@@ -135,16 +133,18 @@ in
         "su -s /bin/sh kixtest -c \"python3 -c 'import socket; s=socket.socket(socket.AF_UNIX); s.connect(\\\"/run/kix/sock/cred\\\")'\""
     )
 
-    # Verify legacy file is materialized on a tmpfs mount with noswap (not unbounded ramfs).
+    # Verify legacy file is materialized on the declaratively mounted noswap tmpfs.
     mount_line = machine.succeed("grep ' /run/kix/files ' /proc/self/mountinfo")
     assert " - tmpfs " in mount_line, f"expected tmpfs mount, got: {mount_line}"
     assert "noswap" in mount_line, f"expected noswap option, got: {mount_line}"
     assert machine.succeed("stat -c %U:%G:%a /run/kix/files/legacy").strip() == "kixtest:kixtest:400"
     assert machine.succeed("cat /run/kix/files/legacy") == "${legacyPayload}"
 
-    # Verify kix-credd restarts cleanly and consumers still pull credentials.
-    machine.succeed("systemctl restart kix-credd.service")
+    # Restarting kix.service keeps kix.socket held by PID 1 and re-activates cleanly.
+    machine.succeed("systemctl stop kix.service")
+    machine.succeed("systemctl is-active kix.socket")
     machine.succeed("systemctl restart kix-cred-consumer.service")
     machine.succeed("systemctl is-active kix-cred-consumer.service")
+    machine.succeed("systemctl is-active kix.service")
   '';
 }

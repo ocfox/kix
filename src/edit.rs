@@ -1,5 +1,5 @@
 use std::fs::{self, Permissions};
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -11,47 +11,70 @@ use zeroize::Zeroizing;
 
 use crate::config::Manifest;
 use crate::crypto::{
-    KixCallbacks, blake2b_hex, decrypt_age, encrypt_age, parse_recipient,
-    parse_single_identity_file,
+    KixCallbacks, decrypt_age, encrypt_age, parse_recipient, parse_single_identity_file, sha256_hex,
 };
 
 const TMPFS_MAGIC: i64 = 0x0102_1994;
-const RAMFS_MAGIC: i64 = 0x8584_58f6u32 as i64;
 
-pub fn run_edit(
-    file: &str,
-    manifest_path: Option<&str>,
-    identity_override: Option<&str>,
-    recipient_overrides: Option<Vec<String>>,
-) -> Result<()> {
-    let callbacks = KixCallbacks::new();
-    let mut identity_path = identity_override.map(str::to_owned);
-    let mut extra_recipients = recipient_overrides;
-
-    if let Some(mp) = manifest_path {
-        let m = Manifest::load(mp)?;
-        if identity_path.as_deref().unwrap_or("").is_empty() {
-            identity_path = Some(m.identity);
-        }
-        if extra_recipients.is_none() {
-            extra_recipients = Some(m.extra_recipients);
-        }
+/// Resolves a bare secret name (e.g. `concord`) to `<secrets_dir>/<name>.age`,
+/// leaving explicit paths or existing files untouched.
+pub fn resolve_secret_path(target: &str, secrets_dir: Option<&Path>) -> PathBuf {
+    let p = Path::new(target);
+    if !target.contains('/')
+        && !target.ends_with(".age")
+        && !p.exists()
+        && let Some(dir) = secrets_dir
+    {
+        return dir.join(format!("{target}.age"));
     }
+    p.to_path_buf()
+}
 
-    let identity_path = identity_path
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("no identity: pass --identity or --manifest"))?;
+pub struct EditOptions<'a> {
+    pub file: &'a str,
+    pub manifest_path: Option<&'a str>,
+    pub identity_override: Option<&'a str>,
+    pub recipient_overrides: Option<Vec<String>>,
+    pub secrets_dir: Option<&'a Path>,
+    pub seal_after: bool,
+    pub from_stdin: bool,
+    pub non_interactive: bool,
+}
 
-    let master = parse_single_identity_file(&identity_path, callbacks.clone())
-        .context("parsing identity")?;
-    let mut recips = vec![master.to_age_recipient(callbacks.clone())?];
-    for r in extra_recipients.unwrap_or_default() {
-        recips.push(parse_recipient(&r, callbacks.clone())?);
-    }
+pub fn run_edit(opts: EditOptions<'_>) -> Result<()> {
+    let callbacks = KixCallbacks::new(opts.non_interactive);
+    let (master, recips) = load_write_context(
+        opts.manifest_path,
+        opts.identity_override,
+        opts.recipient_overrides,
+        callbacks.clone(),
+    )?;
 
-    let target = Path::new(file);
+    let target = resolve_secret_path(opts.file, opts.secrets_dir);
     if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).with_context(|| format!("creating directory for {file:?}"))?;
+        fs::create_dir_all(parent)
+            .with_context(|| format!("creating directory for {:?}", target))?;
+    }
+
+    // Explicit --stdin bypasses the editor and temp file completely.
+    if opts.from_stdin {
+        let mut plain = Zeroizing::new(Vec::new());
+        io::stdin()
+            .read_to_end(&mut plain)
+            .context("reading secret plaintext from stdin")?;
+        if plain.is_empty() {
+            bail!("refusing to write empty secret from stdin");
+        }
+        let encrypted = encrypt_age(&plain, &recips).context("encrypting secret")?;
+        write_file_atomic(&target, &encrypted, 0o644)?;
+        eprintln!("kix: wrote encrypted file {}", target.display());
+        if opts.seal_after {
+            let mp = opts
+                .manifest_path
+                .ok_or_else(|| anyhow::anyhow!("--seal requires --manifest"))?;
+            crate::seal::run_seal(mp, None, &[], opts.non_interactive)?;
+        }
+        return Ok(());
     }
 
     let tmp_dir = plaintext_dir();
@@ -63,10 +86,10 @@ pub fn run_edit(
     let tmp_path = tmp.path().to_path_buf();
 
     let (existing, pre_hash) = if target.exists() {
-        let ct = fs::read(target).with_context(|| format!("reading {file:?}"))?;
+        let ct = fs::read(&target).with_context(|| format!("reading {:?}", target))?;
         let id = master.to_age_identity(callbacks)?;
-        let plain = decrypt_age(&ct, &[id]).with_context(|| format!("decrypting {file:?}"))?;
-        let hash = blake2b_hex(&plain);
+        let plain = decrypt_age(&ct, &[id]).with_context(|| format!("decrypting {:?}", target))?;
+        let hash = sha256_hex(&plain);
         tmp.write_all(&plain).context("writing temp plaintext")?;
         tmp.flush().context("flushing temp plaintext")?;
         (true, hash)
@@ -90,20 +113,62 @@ pub fn run_edit(
         eprintln!("kix: no content written, nothing to do");
         return Ok(());
     }
-    if existing && blake2b_hex(&edited) == pre_hash {
+    if existing && sha256_hex(&edited) == pre_hash {
         eprintln!("kix: file unchanged");
         return Ok(());
     }
 
     let encrypted = encrypt_age(&edited, &recips).context("encrypting secret")?;
-    write_file_atomic(target, &encrypted, 0o644)?;
+    write_file_atomic(&target, &encrypted, 0o644)?;
 
     if existing {
-        eprintln!("kix: edited and re-encrypted {file}");
+        eprintln!("kix: edited and re-encrypted {}", target.display());
     } else {
-        eprintln!("kix: created encrypted file {file}");
+        eprintln!("kix: created encrypted file {}", target.display());
+    }
+
+    if opts.seal_after {
+        let mp = opts
+            .manifest_path
+            .ok_or_else(|| anyhow::anyhow!("--seal requires --manifest"))?;
+        crate::seal::run_seal(mp, None, &[], opts.non_interactive)?;
     }
     Ok(())
+}
+
+fn load_write_context(
+    manifest_path: Option<&str>,
+    identity_override: Option<&str>,
+    recipient_overrides: Option<Vec<String>>,
+    callbacks: KixCallbacks,
+) -> Result<(
+    crate::crypto::LoadedIdentity,
+    Vec<Box<dyn age::Recipient + Send>>,
+)> {
+    let mut identity_path = identity_override.map(str::to_owned);
+    let mut extra_recipients = recipient_overrides;
+
+    if let Some(mp) = manifest_path {
+        let m = Manifest::load(mp)?;
+        if identity_path.as_deref().unwrap_or("").is_empty() {
+            identity_path = Some(m.identity);
+        }
+        if extra_recipients.is_none() {
+            extra_recipients = Some(m.extra_recipients);
+        }
+    }
+
+    let identity_path = identity_path
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("no identity: pass --identity or --manifest"))?;
+
+    let master = parse_single_identity_file(&identity_path, callbacks.clone())
+        .context("parsing identity")?;
+    let mut recips = vec![master.to_age_recipient(callbacks.clone())?];
+    for r in extra_recipients.unwrap_or_default() {
+        recips.push(parse_recipient(&r, callbacks.clone())?);
+    }
+    Ok((master, recips))
 }
 
 pub fn write_file_atomic(path: &Path, data: &[u8], mode: u32) -> Result<()> {
@@ -147,6 +212,5 @@ fn memory_backed(path: &Path) -> bool {
     let Ok(st) = statfs(path) else {
         return false;
     };
-    let fs_type = st.f_type;
-    fs_type == TMPFS_MAGIC || fs_type == RAMFS_MAGIC
+    st.f_type == TMPFS_MAGIC
 }

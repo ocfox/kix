@@ -18,7 +18,7 @@ let
     vendorHash = "sha256-6JBArN7ee+wSgk9MDs5L5yHDjoabkYexkCL4GFQ//Nc=";
   };
 
-  hostPubkey = lib.removeSuffix "\n" (builtins.readFile ./fixtures/ssh_host_ed25519_key.pub);
+  hostPubkey = lib.removeSuffix "\n" (builtins.readFile ./fixtures/host.pub);
   pin = "123456";
   secrets = [
     "alpha"

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{Read, Write};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
@@ -8,38 +8,38 @@ use std::sync::{Arc, Mutex};
 use age::armor::ArmoredReader;
 use age::cli_common::UiCallbacks;
 use age::secrecy::SecretString;
-use age::{
-    Callbacks, Decryptor, Encryptor, Identity, NoCallbacks, Recipient, plugin, pq, scrypt, ssh,
-    x25519,
-};
+use age::{Callbacks, Decryptor, Encryptor, Identity, NoCallbacks, Recipient, plugin, pq, scrypt};
 use anyhow::{Context, Result, anyhow, bail};
-use blake2::digest::consts::U32;
-use blake2::{Blake2b, Digest};
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-type Blake2b256 = Blake2b<U32>;
-
 pub const PLUGIN_STAMP_PREFIX: &str = "plugin:";
-pub const LEGACY_PLUGIN_IDENTITY: &str = "<identity-based recipient>";
 const ARMOR_HEADER: &str = "-----BEGIN AGE ENCRYPTED FILE-----";
 const BINARY_HEADER: &str = "age-encryption.org/v1";
 const HASH_HEX_LEN: usize = 64;
 
 /// Terminal/pinentry callbacks that cache secret answers for one CLI invocation.
-///
-/// Plugins spawn a fresh process on every unwrap, so a token with PIN policy
-/// "always" would otherwise prompt once per secret during `seal`.
-#[derive(Clone, Default)]
+/// When `non_interactive` is true, any prompt fails immediately instead of
+/// blocking on a TTY or pinentry dialog (useful for CI and agents).
+#[derive(Clone)]
 pub struct KixCallbacks {
+    non_interactive: bool,
     cache: Arc<Mutex<HashMap<String, SecretString>>>,
 }
 
 impl KixCallbacks {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(non_interactive: bool) -> Self {
+        Self {
+            non_interactive,
+            cache: Arc::new(Mutex::new(HashMap::new())),
+        }
     }
 
     pub fn ask_passphrase(&self, description: &str) -> Option<SecretString> {
+        if self.non_interactive {
+            eprintln!("kix: non-interactive mode cannot prompt for: {description}");
+            return None;
+        }
         let mut cache = self.cache.lock().unwrap();
         if let Some(secret) = cache.get(description) {
             return Some(secret.clone());
@@ -52,14 +52,24 @@ impl KixCallbacks {
 
 impl Callbacks for KixCallbacks {
     fn display_message(&self, message: &str) {
-        UiCallbacks.display_message(message);
+        if !self.non_interactive {
+            UiCallbacks.display_message(message);
+        }
     }
 
     fn confirm(&self, message: &str, yes_string: &str, no_string: Option<&str>) -> Option<bool> {
+        if self.non_interactive {
+            eprintln!("kix: non-interactive mode cannot confirm: {message}");
+            return None;
+        }
         UiCallbacks.confirm(message, yes_string, no_string)
     }
 
     fn request_public_string(&self, description: &str) -> Option<String> {
+        if self.non_interactive {
+            eprintln!("kix: non-interactive mode cannot prompt for: {description}");
+            return None;
+        }
         UiCallbacks.request_public_string(description)
     }
 
@@ -68,34 +78,20 @@ impl Callbacks for KixCallbacks {
     }
 }
 
-/// A single identity held by kix, keeping enough metadata to derive both the
-/// recipient it encrypts back to and the public stamp name.
-#[allow(deprecated)]
+/// A single post-quantum or plugin identity held by kix.
 #[derive(Clone)]
 pub enum LoadedIdentity {
-    X25519(x25519::Identity),
     Pq(pq::Identity),
-    Ssh {
-        identity: ssh::Identity,
-        recipient: ssh::Recipient,
-    },
-    Plugin {
-        identity: plugin::Identity,
-    },
+    Plugin { identity: plugin::Identity },
 }
 
-#[allow(deprecated)]
 impl LoadedIdentity {
     pub fn to_age_identity(
         &self,
         callbacks: KixCallbacks,
     ) -> Result<Box<dyn Identity + Send + Sync>> {
         match self {
-            LoadedIdentity::X25519(id) => Ok(Box::new(id.clone())),
             LoadedIdentity::Pq(id) => Ok(Box::new(id.clone())),
-            LoadedIdentity::Ssh { identity, .. } => {
-                Ok(Box::new(identity.clone().with_callbacks(callbacks)))
-            }
             LoadedIdentity::Plugin { identity } => {
                 let p = plugin::IdentityPluginV1::new(
                     identity.plugin(),
@@ -110,9 +106,7 @@ impl LoadedIdentity {
 
     pub fn to_age_recipient(&self, callbacks: KixCallbacks) -> Result<Box<dyn Recipient + Send>> {
         match self {
-            LoadedIdentity::X25519(id) => Ok(Box::new(id.to_public())),
             LoadedIdentity::Pq(id) => Ok(Box::new(id.to_public())),
-            LoadedIdentity::Ssh { recipient, .. } => Ok(Box::new(recipient.clone())),
             LoadedIdentity::Plugin { identity } => {
                 let p = plugin::RecipientPluginV1::new(
                     identity.plugin(),
@@ -128,11 +122,9 @@ impl LoadedIdentity {
 
     pub fn stamp_name(&self) -> String {
         match self {
-            LoadedIdentity::X25519(id) => id.to_public().to_string(),
             LoadedIdentity::Pq(id) => id.to_public().to_string(),
-            LoadedIdentity::Ssh { recipient, .. } => recipient.to_string().trim().to_owned(),
             LoadedIdentity::Plugin { identity } => {
-                let fp = &blake2b_hex(identity.to_string().as_bytes())[..16];
+                let fp = &sha256_hex(identity.to_string().as_bytes())[..16];
                 format!("{PLUGIN_STAMP_PREFIX}{}:{fp}", identity.plugin())
             }
         }
@@ -164,7 +156,6 @@ pub fn parse_single_identity_file(path: &str, callbacks: KixCallbacks) -> Result
     Ok(ids.into_iter().next().expect("non-empty"))
 }
 
-#[allow(deprecated)]
 fn parse_identities_bytes(
     data: &[u8],
     name: &str,
@@ -179,17 +170,10 @@ fn parse_identities_bytes(
     }
 
     if data.starts_with(b"-----BEGIN") {
-        let text = std::str::from_utf8(data)
-            .with_context(|| format!("SSH identity file {name:?} is not valid UTF-8"))?;
-        let id =
-            ssh::Identity::from_buffer(io::BufReader::new(text.as_bytes()), Some(name.to_owned()))
-                .with_context(|| format!("parsing SSH identity in {name:?}"))?;
-        let recipient = ssh::Recipient::try_from(id.clone())
-            .map_err(|e| anyhow!("unsupported SSH identity in {name:?}: {e:?}"))?;
-        return Ok(vec![LoadedIdentity::Ssh {
-            identity: id,
-            recipient,
-        }]);
+        bail!(
+            "SSH private keys are not supported in kix v2 (non-PQ legacy format); \
+             use an age1pq1 identity (age-keygen -pq) or an age plugin"
+        );
     }
 
     let text = std::str::from_utf8(data)
@@ -202,10 +186,13 @@ fn parse_identities_bytes(
         }
         if let Ok(id) = line.parse::<pq::Identity>() {
             ids.push(LoadedIdentity::Pq(id));
-        } else if let Ok(id) = line.parse::<x25519::Identity>() {
-            ids.push(LoadedIdentity::X25519(id));
         } else if let Ok(id) = line.parse::<plugin::Identity>() {
             ids.push(LoadedIdentity::Plugin { identity: id });
+        } else if line.starts_with("AGE-SECRET-KEY-1") {
+            bail!(
+                "line {}: classic X25519 identity is not supported in kix v2; use age-keygen -pq",
+                idx + 1
+            );
         } else if line.starts_with("age1") {
             bail!("line {}: apparent recipient in identities file", idx + 1);
         } else {
@@ -245,33 +232,20 @@ fn parse_encrypted_identity_file(
     parse_identities_bytes(&plain, name, callbacks, false)
 }
 
-/// Parses a host key file for `kix credd` (SSH Ed25519/RSA, native X25519, PQ, or plugin).
-#[allow(deprecated)]
+/// Parses a host key file for `kix serve` (PQ `AGE-SECRET-KEY-PQ-1...` or plugin identity).
 pub fn parse_host_key_identities(path: &Path) -> Result<Vec<Box<dyn Identity + Send + Sync>>> {
     let data =
         Zeroizing::new(fs::read(path).with_context(|| format!("reading host key {:?}", path))?);
-    let mut out: Vec<Box<dyn Identity + Send + Sync>> = Vec::new();
-
     if data.starts_with(b"-----BEGIN") {
-        let text = std::str::from_utf8(&data)
-            .with_context(|| format!("SSH host key {:?} is not valid UTF-8", path))?;
-        let id = ssh::Identity::from_buffer(
-            io::BufReader::new(text.as_bytes()),
-            Some(path.display().to_string()),
-        )
-        .with_context(|| format!("parsing SSH host key {:?}", path))?;
-        if matches!(id, ssh::Identity::Encrypted(_)) {
-            bail!("SSH host key {:?} is passphrase-encrypted", path);
-        }
-        if matches!(id, ssh::Identity::Unsupported(_)) {
-            bail!("SSH host key {:?} has an unsupported key type", path);
-        }
-        out.push(Box::new(id));
-        return Ok(out);
+        bail!(
+            "SSH host key {:?} is not supported in kix v2; use age-keygen -pq or age-plugin-tpm",
+            path
+        );
     }
 
     let text = std::str::from_utf8(&data)
         .with_context(|| format!("age host key {:?} is not valid UTF-8", path))?;
+    let mut out: Vec<Box<dyn Identity + Send + Sync>> = Vec::new();
     for line in text.lines() {
         let line = line.trim_end_matches('\r');
         if line.is_empty() || line.starts_with('#') {
@@ -279,15 +253,13 @@ pub fn parse_host_key_identities(path: &Path) -> Result<Vec<Box<dyn Identity + S
         }
         if let Ok(id) = line.parse::<pq::Identity>() {
             out.push(Box::new(id));
-        } else if let Ok(id) = line.parse::<x25519::Identity>() {
-            out.push(Box::new(id));
         } else if let Ok(id) = line.parse::<plugin::Identity>() {
             let p =
                 plugin::IdentityPluginV1::new(id.plugin(), std::slice::from_ref(&id), NoCallbacks)
                     .map_err(|e| anyhow!("resolving host plugin {:?}: {e}", id.plugin()))?;
             out.push(Box::new(p));
         } else {
-            bail!("unrecognized identity line in {:?}", path);
+            bail!("unsupported or unrecognized identity line in {:?}", path);
         }
     }
     if out.is_empty() {
@@ -296,14 +268,8 @@ pub fn parse_host_key_identities(path: &Path) -> Result<Vec<Box<dyn Identity + S
     Ok(out)
 }
 
-#[allow(deprecated)]
 pub fn parse_recipient(s: &str, callbacks: KixCallbacks) -> Result<Box<dyn Recipient + Send>> {
     let s = s.trim();
-    if s.starts_with("ssh-") {
-        let r = ssh::Recipient::from_str(s)
-            .map_err(|e| anyhow!("parsing SSH recipient {s:?}: {e:?}"))?;
-        return Ok(Box::new(r));
-    }
     if s.starts_with("age1pq1") {
         let r = pq::Recipient::from_str(s).map_err(|e| anyhow!("parsing PQ recipient: {e}"))?;
         return Ok(Box::new(r));
@@ -311,11 +277,6 @@ pub fn parse_recipient(s: &str, callbacks: KixCallbacks) -> Result<Box<dyn Recip
     if s.starts_with("age1tagpq1") {
         let r = age::tagpq::Recipient::from_str(s)
             .map_err(|e| anyhow!("parsing tagpq recipient: {e}"))?;
-        return Ok(Box::new(r));
-    }
-    if s.starts_with("age1tag1") {
-        let r =
-            age::tag::Recipient::from_str(s).map_err(|e| anyhow!("parsing tag recipient: {e}"))?;
         return Ok(Box::new(r));
     }
     if s.starts_with("age1") && s.matches('1').count() > 1 {
@@ -326,12 +287,9 @@ pub fn parse_recipient(s: &str, callbacks: KixCallbacks) -> Result<Box<dyn Recip
             .map_err(|e| anyhow!("resolving plugin for recipient {s:?}: {e}"))?;
         return Ok(Box::new(r));
     }
-    if s.starts_with("age1") {
-        let r =
-            x25519::Recipient::from_str(s).map_err(|e| anyhow!("parsing x25519 recipient: {e}"))?;
-        return Ok(Box::new(r));
-    }
-    bail!("unknown recipient type: {s:?}")
+    bail!(
+        "unsupported recipient (kix v2 requires age1pq1, age1tagpq1, or a plugin recipient): {s:?}"
+    )
 }
 
 pub fn encrypt_age(plaintext: &[u8], recipients: &[Box<dyn Recipient + Send>]) -> Result<Vec<u8>> {
@@ -373,16 +331,15 @@ pub fn decrypt_age(
     Ok(plain)
 }
 
-pub fn blake2b_hex(data: &[u8]) -> String {
-    let mut hasher = Blake2b256::new();
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
     hasher.update(data);
     hex::encode(hasher.finalize())
 }
 
 /// Identifies a source ciphertext sealed to a given host recipient.
-/// Matches kix v1 byte-for-byte so existing caches stay valid without resealing.
 pub fn hash_secret(content: &[u8], host_recipient: &str) -> String {
-    let mut hasher = Blake2b256::new();
+    let mut hasher = Sha256::new();
     hasher.update(content);
     hasher.update(host_recipient.trim().as_bytes());
     hex::encode(hasher.finalize())
@@ -434,8 +391,8 @@ mod tests {
 
     #[test]
     fn hash_secret_trims_recipient_whitespace() {
-        let h1 = hash_secret(b"cipher", "ssh-ed25519 AAAAC3Nz");
-        let h2 = hash_secret(b"cipher", "ssh-ed25519 AAAAC3Nz\n");
+        let h1 = hash_secret(b"cipher", "age1pq1example");
+        let h2 = hash_secret(b"cipher", "age1pq1example\n");
         assert_eq!(h1, h2);
         assert_eq!(h1.len(), HASH_HEX_LEN);
     }
@@ -453,19 +410,31 @@ mod tests {
     }
 
     #[test]
-    fn decrypt_fixture_with_ssh_identity() {
-        let id = parse_single_identity_file("tests/fixtures/id.txt", KixCallbacks::new()).unwrap();
+    fn decrypt_fixture_with_pq_identity() {
+        let id =
+            parse_single_identity_file("tests/fixtures/id.txt", KixCallbacks::new(true)).unwrap();
         let ct = fs::read("tests/fixtures/test.age").unwrap();
-        let age_id = id.to_age_identity(KixCallbacks::new()).unwrap();
+        let age_id = id.to_age_identity(KixCallbacks::new(true)).unwrap();
         let plain = decrypt_age(&ct, &[age_id]).unwrap();
         assert_eq!(&*plain, b"s3cr3t-payload");
     }
 
     #[test]
-    fn parse_host_key_accepts_ssh_fixture() {
-        let ids =
-            parse_host_key_identities(Path::new("tests/fixtures/ssh_host_ed25519_key")).unwrap();
+    fn parse_host_key_accepts_pq_fixture() {
+        let ids = parse_host_key_identities(Path::new("tests/fixtures/host.key")).unwrap();
         assert_eq!(ids.len(), 1);
+    }
+
+    #[test]
+    fn rejects_legacy_ssh_recipient() {
+        assert!(parse_recipient("ssh-ed25519 AAAAC3Nz", KixCallbacks::new(true)).is_err());
+        assert!(
+            parse_recipient(
+                "age1qyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqs3290gq",
+                KixCallbacks::new(true)
+            )
+            .is_err()
+        );
     }
 
     #[test]

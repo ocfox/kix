@@ -1,21 +1,20 @@
 use std::ffi::CString;
-use std::fs::{self, OpenOptions, Permissions};
+use std::fs::{self, Permissions};
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
-use rustix::fs::{FlockOperation, Gid, Uid, fchown, flock};
-use rustix::mount::{MountFlags, mount};
+use rustix::fs::{Gid, Uid, fchown};
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
+/// Pulls one secret from `kix.socket` and atomically writes it to `dest_path`.
+/// The `tmpfs,noswap` mount itself is managed declaratively by `systemd.mounts`.
 pub fn run_materialize(
     socket_path: &str,
     dest_path: &str,
-    mount_point: &str,
-    size: &str,
     mode_str: &str,
     owner: &str,
     group: &str,
@@ -24,16 +23,12 @@ pub fn run_materialize(
     let uid = lookup_uid(owner)?;
     let gid = lookup_gid(group)?;
 
-    // Pull plaintext from kix-credd over the 0600 root-only AF_UNIX socket.
     let mut stream = UnixStream::connect(socket_path)
-        .with_context(|| format!("connecting to kix-credd socket {socket_path:?}"))?;
+        .with_context(|| format!("connecting to kix socket {socket_path:?}"))?;
     let mut plain = Zeroizing::new(Vec::new());
     stream
         .read_to_end(&mut plain)
         .with_context(|| format!("reading credential from {socket_path:?}"))?;
-
-    let mp = Path::new(mount_point);
-    ensure_noswap_tmpfs(mp, size)?;
 
     let dest = Path::new(dest_path);
     let parent = dest
@@ -57,74 +52,6 @@ pub fn run_materialize(
 
     eprintln!("kix: materialized {}", dest.display());
     Ok(())
-}
-
-/// Ensures `mount_point` is its own `tmpfs` mount with the `noswap` option
-/// (Linux >= 6.4). Serialized with a lock file so parallel `kix-file-*` units
-/// never race on mount(2).
-fn ensure_noswap_tmpfs(mount_point: &Path, size: &str) -> Result<()> {
-    fs::create_dir_all(mount_point)
-        .with_context(|| format!("creating mount point {:?}", mount_point))?;
-
-    let lock_path = mount_point
-        .parent()
-        .unwrap_or_else(|| Path::new("/run"))
-        .join(".kix-materialize.lock");
-    let lock_file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)
-        .with_context(|| format!("opening lock file {:?}", lock_path))?;
-    flock(&lock_file, FlockOperation::LockExclusive)
-        .with_context(|| format!("locking {:?}", lock_path))?;
-
-    if is_noswap_tmpfs_mount(mount_point)? {
-        return Ok(());
-    }
-
-    let opts = format!("noswap,size={size},mode=0751");
-    let opts_c = CString::new(opts.as_str()).context("invalid tmpfs mount options")?;
-    mount(
-        "tmpfs",
-        mount_point,
-        "tmpfs",
-        MountFlags::NOSUID | MountFlags::NODEV,
-        opts_c.as_c_str(),
-    )
-    .with_context(|| {
-        format!(
-            "mounting tmpfs ({opts}) at {:?} (requires Linux >= 6.4 for noswap)",
-            mount_point
-        )
-    })?;
-
-    Ok(())
-}
-
-fn is_noswap_tmpfs_mount(mount_point: &Path) -> Result<bool> {
-    let target = mount_point.to_string_lossy();
-    let mountinfo =
-        fs::read_to_string("/proc/self/mountinfo").context("reading /proc/self/mountinfo")?;
-    for line in mountinfo.lines() {
-        let Some((left, right)) = line.split_once(" - ") else {
-            continue;
-        };
-        let fields: Vec<&str> = left.split_whitespace().collect();
-        if fields.len() < 5 || fields[4] != target {
-            continue;
-        }
-        let right_fields: Vec<&str> = right.split_whitespace().collect();
-        if right_fields.len() < 3 {
-            continue;
-        }
-        let fstype = right_fields[0];
-        let super_opts = right_fields[2];
-        if fstype == "tmpfs" && super_opts.split(',').any(|o| o == "noswap") {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 pub fn parse_permissions(s: &str) -> Result<u32> {

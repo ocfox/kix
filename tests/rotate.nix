@@ -17,7 +17,7 @@ let
     vendorHash = "sha256-6JBArN7ee+wSgk9MDs5L5yHDjoabkYexkCL4GFQ//Nc=";
   };
 
-  hostPubkey = lib.removeSuffix "\n" (builtins.readFile ./fixtures/ssh_host_ed25519_key.pub);
+  hostPubkey = lib.removeSuffix "\n" (builtins.readFile ./fixtures/host.pub);
   extraRecipient = lib.removeSuffix "\n" (builtins.readFile ./fixtures/id.pub);
   extraIdentity = ./fixtures/id.txt;
   payload = "rotate-me";
@@ -99,11 +99,6 @@ runCommand "kix-rotate-plugin-identity"
       echo "FAIL: the old identity still reads the source secret" >&2
       exit 1
     fi
-
-    echo "--- a legacy stamp is upgraded rather than refused"
-    printf 'identity <identity-based recipient>\n' > cache/.recipients
-    kix seal --manifest manifest.json
-    grep -q '^identity plugin:kixtest:' cache/.recipients
 
     echo "--- the extra recipient cannot read the source yet"
     if DUMP_TO=$PWD/nope EDITOR=$PWD/dump kix edit -i ${extraIdentity} secrets/test.age 2> /dev/null; then

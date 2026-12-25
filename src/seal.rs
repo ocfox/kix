@@ -15,13 +15,33 @@ use crate::recipients::{refresh_recipients, report_foreign};
 
 type HostPlan = BTreeMap<String, PathBuf>;
 
-pub fn run_seal(manifest_path: &str, old_identity_path: Option<&str>) -> Result<()> {
+pub fn run_seal(
+    manifest_path: &str,
+    old_identity_path: Option<&str>,
+    hosts: &[String],
+    non_interactive: bool,
+) -> Result<()> {
     eprintln!("kix: sealing...");
     let manifest = Manifest::load(manifest_path)?;
-    let callbacks = KixCallbacks::new();
+    let callbacks = KixCallbacks::new(non_interactive);
     let master = parse_single_identity_file(&manifest.identity, callbacks.clone())
         .context("parsing identity")?;
-    let profiles = Profile::load_all(&manifest.profiles)?;
+    let all_profiles = Profile::load_all(&manifest.profiles)?;
+    if all_profiles.is_empty() {
+        bail!("manifest has no host profiles to seal; run `nix run .#kix-seal`");
+    }
+    let profiles: Vec<Profile> = if hosts.is_empty() {
+        all_profiles
+    } else {
+        let filtered: Vec<Profile> = all_profiles
+            .into_iter()
+            .filter(|p| hosts.iter().any(|h| h == &p.host_name))
+            .collect();
+        if filtered.is_empty() {
+            bail!("no matching host(s) found for {:?}", hosts);
+        }
+        filtered
+    };
 
     let mut ciphertexts: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     for p in &profiles {
@@ -34,7 +54,7 @@ pub fn run_seal(manifest_path: &str, old_identity_path: Option<&str>) -> Result<
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     bail!(
                         "secret {id:?} is declared but {src} does not exist:\n\n\
-                         \x20   nix run .#kix-edit -- {src}"
+                         \x20   nix run .#kix-edit -- {id}"
                     );
                 }
                 Err(e) => return Err(e).with_context(|| format!("reading secret {id:?} ({src})")),
@@ -42,16 +62,20 @@ pub fn run_seal(manifest_path: &str, old_identity_path: Option<&str>) -> Result<
         }
     }
 
-    let foreign = refresh_recipients(
-        &manifest,
-        &master,
-        old_identity_path,
-        &profiles,
-        &mut ciphertexts,
-        callbacks.clone(),
-    )?;
+    // Recipient refresh touches shared source files, so run it only on full seals.
+    let foreign = if hosts.is_empty() {
+        refresh_recipients(
+            &manifest,
+            &master,
+            old_identity_path,
+            &profiles,
+            &mut ciphertexts,
+            callbacks.clone(),
+        )?
+    } else {
+        Vec::new()
+    };
 
-    // Build plan: host -> {secret_id -> dest_path}
     let mut plan: BTreeMap<String, HostPlan> = BTreeMap::new();
     let mut current: BTreeSet<PathBuf> = BTreeSet::new();
     for p in &profiles {
@@ -65,7 +89,6 @@ pub fn run_seal(manifest_path: &str, old_identity_path: Option<&str>) -> Result<
         }
     }
 
-    // Remove outdated cache entries
     for p in &profiles {
         let host_dir = Path::new(&manifest.cache).join(&p.host_name);
         let entries = match fs::read_dir(&host_dir) {
@@ -90,7 +113,6 @@ pub fn run_seal(manifest_path: &str, old_identity_path: Option<&str>) -> Result<
         }
     }
 
-    // Determine missing entries
     let mut missing: BTreeMap<String, HostPlan> = BTreeMap::new();
     for (host_id, host_plan) in &plan {
         for (id, path) in host_plan {

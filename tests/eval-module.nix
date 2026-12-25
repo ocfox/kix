@@ -1,5 +1,5 @@
 # Evaluation-only coverage for flake-module.nix, which nothing else exercises:
-# the NixOS tests import ../module directly and hand-write the JSON the binary
+# the NixOS tests import ../nix/nixos-module.nix directly and hand-write the JSON the binary
 # reads, so the wiring between the two sides has until now only ever been
 # checked by hand.
 #
@@ -77,7 +77,7 @@ let
               fsType = "ext4";
             };
 
-            kix.hostPubkey = "age1qyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqs3290gq";
+            kix.hostPubkey = lib.removeSuffix "\n" (builtins.readFile ./fixtures/host.pub);
             kix.secrets = {
               # The default: <secretsDir>/<name>.age.
               inSecretsDir = { };

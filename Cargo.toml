@@ -4,19 +4,19 @@ version = "2.0.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
-description = "Secret manager for NixOS built on age and systemd credentials"
+description = "Secret manager for NixOS built on post-quantum age and systemd credentials"
 homepage = "https://github.com/ocfox/kix"
 
 [dependencies]
-age = { version = "0.13.0", features = ["armor", "cli-common", "plugin", "ssh"] }
+age = { version = "0.13.0", default-features = false, features = ["armor", "cli-common", "plugin"] }
 anyhow = "1"
-blake2 = "0.11"
 clap = { version = "4", features = ["derive"] }
 hex = "0.4"
 libc = "0.2"
-rustix = { version = "1", features = ["event", "fs", "mount", "net", "process"] }
+rustix = { version = "1", features = ["event", "fs", "net", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 tempfile = "3"
 zeroize = "1"
 

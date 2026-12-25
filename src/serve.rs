@@ -1,86 +1,58 @@
-use std::fs::{self, Permissions};
+use std::fs;
 use std::io::Write;
 use std::os::fd::{FromRawFd, OwnedFd};
-use std::os::linux::net::SocketAddrExt;
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{SocketAddr, UnixDatagram, UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
+use std::time::Duration;
 
 use age::Identity;
 use anyhow::{Context, Result, anyhow, bail};
-use rustix::event::{PollFd, PollFlags, poll};
-use rustix::fs::Mode;
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::net::sockopt;
-use rustix::process::umask;
 
 use crate::config::Profile;
 use crate::crypto::{decrypt_age, find_cache_entry, parse_host_key_identities};
 
-/// Runs the lazy per-secret `AF_UNIX` credential provider for systemd `LoadCredential=`.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Serves per-secret `AF_UNIX` sockets passed by systemd socket activation
+/// (`LISTEN_FDS` / `LISTEN_PID`).
 ///
-/// Single-threaded and event-driven via `poll(2)` + `signalfd(2)` (zero polling
-/// wakeups, minimal RSS). Every socket is bound under `umask(0077)` so it is
-/// `0600 root:root` from creation, and every peer is verified via `SO_PEERCRED`.
-pub fn run_credd(profile_path: &str) -> Result<()> {
+/// Maps each inherited socket fd to its secret ID via `getsockname()` path
+/// basename so ordering never depends on `ListenStream=` order. Exits cleanly
+/// after `IDLE_TIMEOUT` of inactivity while PID 1 keeps holding the sockets.
+pub fn run_serve(profile_path: &str) -> Result<()> {
     let profile = Profile::load(profile_path)?;
-    let socket_dir = Path::new(&profile.socket_dir);
-
-    fs::create_dir_all(socket_dir)
-        .with_context(|| format!("creating socket dir {:?}", socket_dir))?;
-    fs::set_permissions(socket_dir, Permissions::from_mode(0o700))
-        .with_context(|| format!("chmod 0700 {:?}", socket_dir))?;
-
-    let mut listeners: Vec<(String, PathBuf, UnixListener)> = Vec::new();
-    let prev_umask = umask(Mode::from_bits_truncate(0o077));
-    let bind_res = (|| -> Result<()> {
-        for id in profile.secrets.keys() {
-            let sock_path = socket_dir.join(id);
-            if sock_path.exists() {
-                fs::remove_file(&sock_path)
-                    .with_context(|| format!("removing stale socket {:?}", sock_path))?;
-            }
-            let listener = UnixListener::bind(&sock_path)
-                .with_context(|| format!("binding socket {:?}", sock_path))?;
-            fs::set_permissions(&sock_path, Permissions::from_mode(0o600))
-                .with_context(|| format!("chmod 0600 {:?}", sock_path))?;
-            listener
-                .set_nonblocking(true)
-                .with_context(|| format!("setting nonblocking on {:?}", sock_path))?;
-            listeners.push((id.clone(), sock_path, listener));
-        }
-        Ok(())
-    })();
-    umask(prev_umask);
-    bind_res?;
+    let listeners = inherited_listeners(&profile)?;
+    if listeners.is_empty() {
+        bail!("no socket-activated listeners received (expected LISTEN_FDS from systemd)");
+    }
 
     let sig_fd = create_signal_fd()?;
     let cache_names = read_cache_names(Path::new(&profile.cache_in_store))?;
+    let idle = Timespec::try_from(IDLE_TIMEOUT).expect("valid idle timeout");
 
-    notify_systemd_ready();
-    eprintln!(
-        "kix-credd: listening on {} secret socket(s) in {}",
-        listeners.len(),
-        socket_dir.display()
-    );
+    eprintln!("kix: activated with {} secret socket(s)", listeners.len());
 
     loop {
         let mut poll_fds = Vec::with_capacity(1 + listeners.len());
         poll_fds.push(PollFd::new(&sig_fd, PollFlags::IN));
-        for (_, _, listener) in &listeners {
+        for (_, listener) in &listeners {
             poll_fds.push(PollFd::new(listener, PollFlags::IN));
         }
 
-        match poll(&mut poll_fds, None) {
-            Ok(_) => {}
+        let ready = match poll(&mut poll_fds, Some(&idle)) {
+            Ok(n) => n,
             Err(rustix::io::Errno::INTR) => continue,
             Err(e) => return Err(e).context("poll failed"),
-        }
+        };
 
-        if poll_fds[0].revents().contains(PollFlags::IN) {
+        if ready == 0 || poll_fds[0].revents().contains(PollFlags::IN) {
+            // Idle timeout or shutdown signal: exit cleanly so PID 1 holds the sockets.
             break;
         }
 
-        for (idx, (id, sock_path, listener)) in listeners.iter().enumerate() {
+        for (idx, (id, listener)) in listeners.iter().enumerate() {
             if !poll_fds[idx + 1].revents().contains(PollFlags::IN) {
                 continue;
             }
@@ -88,12 +60,12 @@ pub fn run_credd(profile_path: &str) -> Result<()> {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         if let Err(e) = handle_connection(stream, id, &profile, &cache_names) {
-                            eprintln!("kix-credd: error serving secret {id:?}: {e:#}");
+                            eprintln!("kix: error serving secret {id:?}: {e:#}");
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                     Err(e) => {
-                        eprintln!("kix-credd: accept error on {:?}: {e}", sock_path);
+                        eprintln!("kix: accept error on secret {id:?}: {e}");
                         break;
                     }
                 }
@@ -101,17 +73,65 @@ pub fn run_credd(profile_path: &str) -> Result<()> {
         }
     }
 
-    for (_, sock_path, _) in listeners {
-        let _ = fs::remove_file(sock_path);
-    }
     Ok(())
 }
 
-/// Blocks `SIGINT`/`SIGTERM` and delivers them cleanly through a `signalfd(2)`
-/// so `poll(2)` wakes up immediately on shutdown without signal handler races.
+fn inherited_listeners(profile: &Profile) -> Result<Vec<(String, UnixListener)>> {
+    let pid_str = std::env::var("LISTEN_PID")
+        .context("LISTEN_PID not set; kix serve must be launched via systemd socket activation")?;
+    let pid: u32 = pid_str
+        .parse()
+        .with_context(|| format!("invalid LISTEN_PID {pid_str:?}"))?;
+    if pid != std::process::id() {
+        bail!(
+            "LISTEN_PID={pid} does not match current pid={}",
+            std::process::id()
+        );
+    }
+
+    let fds_str = std::env::var("LISTEN_FDS")
+        .context("LISTEN_FDS not set; kix serve must be launched via systemd socket activation")?;
+    let count: i32 = fds_str
+        .parse()
+        .with_context(|| format!("invalid LISTEN_FDS {fds_str:?}"))?;
+
+    let mut listeners = Vec::with_capacity(count.max(0) as usize);
+    for i in 0..count {
+        let raw_fd = 3 + i;
+        // SAFETY: systemd guarantees fds 3..3+LISTEN_FDS are freshly inherited
+        // open sockets owned exclusively by this process.
+        let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let listener = UnixListener::from(owned);
+        let addr = listener
+            .local_addr()
+            .with_context(|| format!("local_addr on fd {raw_fd}"))?;
+        let path = addr
+            .as_pathname()
+            .ok_or_else(|| anyhow!("inherited fd {raw_fd} is an unnamed or abstract socket"))?;
+        let id = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| anyhow!("inherited socket {:?} has no valid UTF-8 secret ID", path))?
+            .to_owned();
+        if !profile.secrets.contains_key(&id) {
+            bail!(
+                "inherited socket {id:?} is not declared in profile for {}",
+                profile.host_name
+            );
+        }
+
+        listener
+            .set_nonblocking(true)
+            .with_context(|| format!("setting nonblocking on socket {id:?}"))?;
+        listeners.push((id, listener));
+    }
+
+    Ok(listeners)
+}
+
 fn create_signal_fd() -> Result<OwnedFd> {
-    // SAFETY: sigset_t is a POD bitmask initialized by sigemptyset before use,
-    // and signalfd creates a new owned fd on success.
+    // SAFETY: sigset_t is initialized by sigemptyset before use, and signalfd
+    // returns a new owned file descriptor on success.
     unsafe {
         let mut mask: libc::sigset_t = std::mem::zeroed();
         if libc::sigemptyset(&mut mask) != 0 {
@@ -130,21 +150,6 @@ fn create_signal_fd() -> Result<OwnedFd> {
             return Err(std::io::Error::last_os_error()).context("signalfd");
         }
         Ok(OwnedFd::from_raw_fd(raw_fd))
-    }
-}
-
-fn notify_systemd_ready() {
-    let Some(sock) = std::env::var_os("NOTIFY_SOCKET") else {
-        return;
-    };
-    let bytes = sock.as_encoded_bytes();
-    let addr = if let Some(rest) = bytes.strip_prefix(b"@") {
-        SocketAddr::from_abstract_name(rest)
-    } else {
-        SocketAddr::from_pathname(Path::new(&sock))
-    };
-    if let (Ok(addr), Ok(dgram)) = (addr, UnixDatagram::unbound()) {
-        let _ = dgram.send_to_addr(b"READY=1\n", &addr);
     }
 }
 
@@ -208,7 +213,7 @@ fn decrypt_with_host_keys(
             match parse_host_key_identities(Path::new(&hk.path)) {
                 Ok(ids) => ids,
                 Err(e) => {
-                    eprintln!("kix-credd: warning: skipping host key {:?}: {e:#}", hk.path);
+                    eprintln!("kix: warning: skipping host key {:?}: {e:#}", hk.path);
                     continue;
                 }
             };

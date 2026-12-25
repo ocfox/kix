@@ -8,8 +8,8 @@ use zeroize::Zeroizing;
 
 use crate::config::{Manifest, Profile};
 use crate::crypto::{
-    KixCallbacks, LEGACY_PLUGIN_IDENTITY, LoadedIdentity, PLUGIN_STAMP_PREFIX, decrypt_age,
-    encrypt_age, parse_recipient, parse_single_identity_file,
+    KixCallbacks, LoadedIdentity, decrypt_age, encrypt_age, parse_recipient,
+    parse_single_identity_file,
 };
 
 pub const STAMP_NAME: &str = ".recipients";
@@ -74,18 +74,8 @@ pub fn refresh_recipients(
         Err(e) => return Err(e).with_context(|| format!("reading {:?}", stamp_path)),
     };
 
-    let mut have = Stamp::parse(&data);
-    let mut upgraded = false;
-    if have.identity == LEGACY_PLUGIN_IDENTITY && want.identity.starts_with(PLUGIN_STAMP_PREFIX) {
-        have.identity = want.identity.clone();
-        upgraded = true;
-    }
-
+    let have = Stamp::parse(&data);
     if have == want {
-        if upgraded {
-            eprintln!("kix: upgrading recipient stamp at {}", stamp_path.display());
-            write_stamp(&stamp_path, &want)?;
-        }
         return Ok(Vec::new());
     }
 

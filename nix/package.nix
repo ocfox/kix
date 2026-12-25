@@ -9,18 +9,18 @@ rustPlatform.buildRustPackage {
   version = "2.0.0";
 
   src = lib.fileset.toSource {
-    root = ./.;
+    root = ../.;
     fileset = lib.fileset.unions [
-      ./Cargo.toml
-      ./Cargo.lock
-      ./src
-      ./tests/fixtures/id.txt
-      ./tests/fixtures/test.age
-      ./tests/fixtures/ssh_host_ed25519_key
+      ../Cargo.toml
+      ../Cargo.lock
+      ../src
+      ../tests/fixtures/id.txt
+      ../tests/fixtures/test.age
+      ../tests/fixtures/host.key
     ];
   };
 
-  cargoLock.lockFile = ./Cargo.lock;
+  cargoLock.lockFile = ../Cargo.lock;
 
   nativeBuildInputs = [
     pkg-config

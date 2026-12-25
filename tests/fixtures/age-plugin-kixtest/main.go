@@ -69,15 +69,20 @@ func newKey(data []byte) (*key, error) {
 }
 
 func (k *key) Wrap(fileKey []byte) ([]*age.Stanza, error) {
+	stanzas, _, err := k.WrapWithLabels(fileKey)
+	return stanzas, err
+}
+
+func (k *key) WrapWithLabels(fileKey []byte) ([]*age.Stanza, []string, error) {
 	nonce := make([]byte, chacha20poly1305.NonceSize)
 	if _, err := rand.Read(nonce); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	return []*age.Stanza{{
 		Type: stanzaType,
 		Args: []string{base64.RawStdEncoding.EncodeToString(nonce)},
 		Body: k.aead.Seal(nil, nonce, fileKey, nil),
-	}}, nil
+	}}, []string{"postquantum"}, nil
 }
 
 func (k *key) Unwrap(stanzas []*age.Stanza) ([]byte, error) {
