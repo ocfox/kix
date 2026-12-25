@@ -142,11 +142,13 @@ pub fn run_seal(
 
     // Encrypt per host in parallel (pure CPU).
     let errors: Mutex<Vec<anyhow::Error>> = Mutex::new(Vec::new());
+    let sealed_paths: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
         for (host_id, secs) in &missing {
             let host_pubkey = &host_pubkeys[host_id];
             let plaintexts = &plaintexts;
             let errors = &errors;
+            let sealed_paths = &sealed_paths;
             let cb = callbacks.clone();
             scope.spawn(move || {
                 let recip = match parse_recipient(host_pubkey, cb) {
@@ -187,7 +189,7 @@ pub fn run_seal(
                             .push(anyhow!("writing {:?}: {e}", dst));
                         continue;
                     }
-                    git_intent_to_add(dst);
+                    sealed_paths.lock().unwrap().push(dst.clone());
                     eprintln!("kix: sealed {id} -> {host_id}");
                 }
             });
@@ -200,18 +202,23 @@ pub fn run_seal(
         bail!("{}", msgs.join("\n"));
     }
 
-    git_intent_to_add(&Path::new(&manifest.cache).join(crate::recipients::STAMP_NAME));
+    let mut to_add = sealed_paths.into_inner().unwrap();
+    to_add.push(Path::new(&manifest.cache).join(crate::recipients::STAMP_NAME));
+    git_intent_to_add_many(&to_add);
     eprintln!("kix: seal complete");
     report_foreign(&foreign);
     Ok(())
 }
 
-/// Best-effort `git add -N` so newly sealed cache entries are immediately
-/// visible to Nix flake evaluation without forcing a manual `git add`.
-pub fn git_intent_to_add(path: &Path) {
+/// Best-effort batched `git add -N` so newly sealed cache entries are
+/// immediately visible to Nix flake evaluation without racing on `.git/index.lock`.
+pub fn git_intent_to_add_many(paths: &[PathBuf]) {
+    if paths.is_empty() {
+        return;
+    }
     let _ = std::process::Command::new("git")
         .args(["add", "-N", "--"])
-        .arg(path)
+        .args(paths)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();
@@ -234,7 +241,7 @@ pub fn seal_in_memory(
     let callbacks = KixCallbacks::new(non_interactive);
     let canon_target = fs::canonicalize(target_path).unwrap_or_else(|_| target_path.to_path_buf());
 
-    let mut sealed_any = false;
+    let mut to_add: Vec<PathBuf> = Vec::new();
     for p in &profiles {
         for (id, s) in &p.secrets {
             let src = Path::new(s.seal_source());
@@ -254,13 +261,13 @@ pub fn seal_in_memory(
             let host_ct = encrypt_age(plaintext, &[recip])
                 .with_context(|| format!("encrypting {id:?} for host {:?}", p.host_name))?;
             crate::edit::write_file_atomic(&dst, &host_ct, 0o644)?;
-            git_intent_to_add(&dst);
+            to_add.push(dst);
             eprintln!("kix: sealed {id} -> {}", p.host_name);
-            sealed_any = true;
         }
     }
-    if sealed_any {
-        git_intent_to_add(target_path);
+    if !to_add.is_empty() {
+        to_add.push(target_path.to_path_buf());
+        git_intent_to_add_many(&to_add);
     }
     Ok(())
 }
