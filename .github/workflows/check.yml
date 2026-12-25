@@ -32,7 +32,6 @@ jobs:
           sudo udevadm trigger --name-match=kvm
 
       - uses: DeterminateSystems/nix-installer-action@v23
-      - uses: DeterminateSystems/magic-nix-cache-action@v15
 
       # Covers package build (cargo test), treefmt, eval/pin/rotate checks, and the VM test.
       - run: nix flake check --print-build-logs
