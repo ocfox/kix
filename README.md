@@ -9,8 +9,8 @@ No SSH or classic X25519 keys. No global `kix-activate` barrier, no `beforeUserb
 ## Requires
 
 - [flake-parts](https://flake.parts) (for `flakeModules.default`)
-- Linux ≥ 6.4 (for `tmpfs` `noswap` when using `legacyFile = true`)
-- `systemd.sysusers.enable = true` or `services.userborn.enable = true` (only for non-root `legacyFile = true` secrets)
+- Linux ≥ 6.4 (for `tmpfs` `noswap` when using `materialize = true`)
+- `systemd.sysusers.enable = true` or `services.userborn.enable = true` (only for non-root `materialize = true` secrets)
 - `security.tpm2.enable = true` and `kix.plugins = [ pkgs.age-plugin-tpm ]` (only for TPM2 host keys)
 - `services.pcscd.enable = true` (on the admin machine, only for smartcard/YubiKey plugins)
 

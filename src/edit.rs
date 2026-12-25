@@ -72,7 +72,7 @@ pub fn run_edit(opts: EditOptions<'_>) -> Result<()> {
             let mp = opts
                 .manifest_path
                 .ok_or_else(|| anyhow::anyhow!("--seal requires --manifest"))?;
-            crate::seal::run_seal(mp, None, &[], opts.non_interactive)?;
+            crate::seal::seal_in_memory(mp, &target, &encrypted, &plain, opts.non_interactive)?;
         }
         return Ok(());
     }
@@ -131,7 +131,7 @@ pub fn run_edit(opts: EditOptions<'_>) -> Result<()> {
         let mp = opts
             .manifest_path
             .ok_or_else(|| anyhow::anyhow!("--seal requires --manifest"))?;
-        crate::seal::run_seal(mp, None, &[], opts.non_interactive)?;
+        crate::seal::seal_in_memory(mp, &target, &encrypted, &edited, opts.non_interactive)?;
     }
     Ok(())
 }

@@ -86,7 +86,8 @@ in
             };
             cache = mkOption {
               type = relativePath;
-              default = "./secrets/cache";
+              default = "${cfg.secretsDir}/cache";
+              defaultText = lib.literalMD ''`"<secretsDir>/cache"`'';
               description = ''
                 Where `seal` writes the per-host sealed secrets, relative to the
                 flake root. This directory must be committed: the NixOS module

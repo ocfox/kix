@@ -187,6 +187,7 @@ pub fn run_seal(
                             .push(anyhow!("writing {:?}: {e}", dst));
                         continue;
                     }
+                    git_intent_to_add(dst);
                     eprintln!("kix: sealed {id} -> {host_id}");
                 }
             });
@@ -199,8 +200,68 @@ pub fn run_seal(
         bail!("{}", msgs.join("\n"));
     }
 
+    git_intent_to_add(&Path::new(&manifest.cache).join(crate::recipients::STAMP_NAME));
     eprintln!("kix: seal complete");
     report_foreign(&foreign);
+    Ok(())
+}
+
+/// Best-effort `git add -N` so newly sealed cache entries are immediately
+/// visible to Nix flake evaluation without forcing a manual `git add`.
+pub fn git_intent_to_add(path: &Path) {
+    let _ = std::process::Command::new("git")
+        .args(["add", "-N", "--"])
+        .arg(path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+/// Seals a single already-decrypted secret directly from memory to every host
+/// that declares it — avoids a second YubiKey touch right after `kix edit`.
+pub fn seal_in_memory(
+    manifest_path: &str,
+    target_path: &Path,
+    ciphertext: &[u8],
+    plaintext: &[u8],
+    non_interactive: bool,
+) -> Result<()> {
+    let manifest = Manifest::load(manifest_path)?;
+    if manifest.profiles.is_empty() {
+        bail!("manifest has no host profiles to seal; run `nix run .#kix-seal`");
+    }
+    let profiles = Profile::load_all(&manifest.profiles)?;
+    let callbacks = KixCallbacks::new(non_interactive);
+    let canon_target = fs::canonicalize(target_path).unwrap_or_else(|_| target_path.to_path_buf());
+
+    let mut sealed_any = false;
+    for p in &profiles {
+        for (id, s) in &p.secrets {
+            let src = Path::new(s.seal_source());
+            let canon_src = fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+            if canon_src != canon_target {
+                continue;
+            }
+            let recip = parse_recipient(&p.host_pubkey, callbacks.clone())
+                .with_context(|| format!("parsing host {:?} recipient", p.host_name))?;
+            let dst = Path::new(&manifest.cache)
+                .join(&p.host_name)
+                .join(cache_entry_name(id, ciphertext, &p.host_pubkey));
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("creating cache dir for {id:?}"))?;
+            }
+            let host_ct = encrypt_age(plaintext, &[recip])
+                .with_context(|| format!("encrypting {id:?} for host {:?}", p.host_name))?;
+            crate::edit::write_file_atomic(&dst, &host_ct, 0o644)?;
+            git_intent_to_add(&dst);
+            eprintln!("kix: sealed {id} -> {}", p.host_name);
+            sealed_any = true;
+        }
+    }
+    if sealed_any {
+        git_intent_to_add(target_path);
+    }
     Ok(())
 }
 

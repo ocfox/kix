@@ -5,8 +5,8 @@ Reference documentation for `kix` v2 (Rust, PQ-only, systemd socket-activated cr
 ## Requirements
 
 - [flake-parts](https://flake.parts) for `flakeModules.default` (`nixosModules.default` itself does not depend on `flake-parts`).
-- **Linux ≥ 6.4** for `tmpfs` `noswap` when any secret sets `legacyFile = true`.
-- **`systemd.sysusers.enable = true`** or **`services.userborn.enable = true`** (only when a `legacyFile = true` secret has a non-root `owner` or `group`).
+- **Linux ≥ 6.4** for `tmpfs` `noswap` when any secret sets `materialize = true`.
+- **`systemd.sysusers.enable = true`** or **`services.userborn.enable = true`** (only when a `materialize = true` secret has a non-root `owner` or `group`).
 - **`security.tpm2.enable = true`** and **`kix.plugins = [ pkgs.age-plugin-tpm ]`** (only for TPM2-bound host keys).
 - **`services.pcscd.enable = true`** on the admin machine (only for YubiKey / smartcard plugins).
 - Any `age-plugin-*` binary used by your admin identity must be on `PATH`.
@@ -66,7 +66,7 @@ flake.kix.identity = inputs.self + "/secrets/age-yubikey-identity-abcd1234.txt";
 | :--- | :--- | :--- |
 | `identity` | `null` (required) | Path to single admin identity (absolute string for plaintext keys, or plugin stub path). |
 | `secretsDir` | `"./secrets"` | Source `.age` directory relative to flake root. |
-| `cache` | `"./secrets/cache"` | Sealed per-host cache directory relative to flake root (commit it). |
+| `cache` | `"${secretsDir}/cache"` | Sealed per-host cache directory relative to flake root (auto `git add -N` on seal). |
 | `extraRecipients` | `[ ]` | Additional recipients encrypted onto every source `.age` file. |
 | `nodes` | `self.nixosConfigurations` | Host configurations scanned by `kix-seal` / `kix-status`. |
 | `nixosModule` | *(read-only)* | Pre-wired NixOS module to import in each host. |
@@ -75,11 +75,11 @@ flake.kix.identity = inputs.self + "/secrets/age-yubikey-identity-abcd1234.txt";
 
 | Option | Default | Description |
 | :--- | :--- | :--- |
-| `hostPubkey` | *(required)* | `age1pq1...` / `age1tagpq1...` / plugin recipient (string or path). |
+| `hostPubkey` | `<secretsDir>/hosts/<host>.pub` | `age1pq1...` / `age1tagpq1...` / plugin recipient (auto-discovered if present). |
 | `hostKeys` | `[ { path = "/var/lib/kix/host.key"; } ]` | Private keys tried lazily by `kix.service`. |
 | `plugins` | `[ ]` | Plugin packages added to `kix.service`'s `PATH`. |
 | `socketDir` | `"/run/kix/sock"` | Directory holding `0600` per-secret sockets. |
-| `filesDir` | `"/run/kix/files"` | Declarative `systemd.mounts` `tmpfs,noswap` mount point for `legacyFile = true`. |
+| `filesDir` | `"/run/kix/files"` | Declarative `systemd.mounts` `tmpfs,noswap` mount point for `materialize = true`. |
 | `filesTmpfsSize` | `"16M"` | Size limit of the `noswap` `tmpfs`. |
 
 ### Per-secret options (`kix.secrets.<id>`)
@@ -89,23 +89,20 @@ Secret IDs must match `[A-Za-z0-9._-]+` and keep `${kix.socketDir}/${id}` under 
 | Option | Default | Description |
 | :--- | :--- | :--- |
 | `file` | `<secretsDir>/<id>.age` | Source `.age` file (files outside the flake are read but never rewritten). |
-| `legacyFile` | `false` | Opt into materializing onto `filesDir` via `kix-file-<id>.service`. |
-| `name` | `<id>` | Filename under `filesDir` when `legacyFile = true`. |
-| `owner` | `"root"` | Owner user when `legacyFile = true`. |
-| `group` | owner's primary group or `"root"` | Owner group when `legacyFile = true`. |
-| `mode` | `"0400"` | Octal mode (`0000`–`0777`) when `legacyFile = true`. |
+| `materialize` | `false` | Opt into materializing onto `filesDir` before `sysinit.target` (no consumer wiring needed). |
+| `name` | `<id>` | Filename under `filesDir` when `materialize = true`. |
+| `owner` | `"root"` | Owner user when `materialize = true`. |
+| `group` | owner's primary group or `"root"` | Owner group when `materialize = true`. |
+| `mode` | `"0400"` | Octal mode (`0000`–`0777`) when `materialize = true`. |
 | `socket` | *(read-only)* | `${kix.socketDir}/${id}`. |
 | `digest` | *(read-only)* | Public SHA-256 hex digest of the sealed cache entry. |
-| `fileUnit` | *(read-only)* | `"kix-file-${id}.service"` when `legacyFile = true`, else `null`. |
-| `path` | *(read-only)* | `${kix.filesDir}/${name}` (throws at eval time unless `legacyFile = true`). |
+| `path` | *(read-only)* | `${kix.filesDir}/${name}` (throws at eval time unless `materialize = true`). |
 
 ### Systemd helper (`systemd.services.<unit>.kixCredentials`)
 
-Maps credential names inside `$CREDENTIALS_DIRECTORY` to declared `kix.secrets` IDs, automatically wiring `serviceConfig.LoadCredential` and `restartTriggers = [ digest ]`:
+Maps credential names inside `$CREDENTIALS_DIRECTORY` to secret IDs, automatically registering the secret, wiring `serviceConfig.LoadCredential`, and appending `digest` to `restartTriggers` — no separate `kix.secrets.<id> = { };` needed:
 
 ```nix
-kix.secrets.concord = { };
-
 systemd.services.concord = {
   kixCredentials."config.yaml" = "concord";
   serviceConfig = {
@@ -115,24 +112,18 @@ systemd.services.concord = {
 };
 ```
 
-### Legacy file bridge (`legacyFile = true`)
+### Materialized file bridge (`materialize = true`)
 
-Use only for upstream NixOS modules that cannot read `LoadCredential=` sockets (`EnvironmentFile=`, `passwordFile`, `privateKeyFile`):
+Use only for upstream NixOS modules that cannot read `LoadCredential=` sockets (`EnvironmentFile=`, `passwordFile`, `privateKeyFile`). Materialized units run before `sysinit.target` and `sysinit-reactivation.target`, so consumers need no extra `requires`/`after` lines:
 
 ```nix
 kix.secrets.cf-dns = {
-  legacyFile = true;
-  owner = "root";
+  materialize = true;
   mode = "0640";
 };
 
-systemd.services.my-acme = {
-  requires = [ config.kix.secrets.cf-dns.fileUnit ];
-  after = [ config.kix.secrets.cf-dns.fileUnit ];
-};
+security.acme.certs."example.com".environmentFile = config.kix.secrets.cf-dns.path;
 ```
-
-`kix-file-<id>.service` uses `wants` + `after` on `kix.socket` and `RequiresMountsFor = [ kix.filesDir ]`, so restarting `kix.service` never tears down running legacy consumers.
 
 ## CLI Reference
 

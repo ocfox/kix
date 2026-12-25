@@ -167,7 +167,7 @@ let
       actual = lib.attrNames hostConfig.kix.internal.profile.secrets.inSecretsDir;
       expected = [
         "group"
-        "legacyFile"
+        "materialize"
         "mode"
         "name"
         "owner"

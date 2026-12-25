@@ -21,7 +21,7 @@ struct StatusReport {
 struct SecretStatus {
     id: String,
     state: &'static str,
-    legacy_file: bool,
+    materialize: bool,
     source: String,
 }
 
@@ -69,7 +69,7 @@ pub fn run_status(manifest_path: &str, hosts: &[String], as_json: bool) -> Resul
             items.push(SecretStatus {
                 id: id.clone(),
                 state,
-                legacy_file: s.legacy_file,
+                materialize: s.materialize,
                 source: src.to_owned(),
             });
         }
@@ -95,12 +95,17 @@ pub fn run_status(manifest_path: &str, hosts: &[String], as_json: bool) -> Resul
         for (host, items) in &report_hosts {
             println!("host: {host}");
             for item in items {
-                let kind = if item.legacy_file {
-                    "legacyFile"
+                let kind = if item.materialize {
+                    "materialize"
                 } else {
                     "credential"
                 };
-                println!("  {:<28} {:<14} {}", item.id, item.state, kind);
+                let hint = match item.state {
+                    "missing_source" => format!("  -> run: nix run .#kix-edit -- {}", item.id),
+                    "needs_seal" => "  -> run: nix run .#kix-seal".to_owned(),
+                    _ => String::new(),
+                };
+                println!("  {:<28} {:<14} {}{hint}", item.id, item.state, kind);
             }
         }
     }

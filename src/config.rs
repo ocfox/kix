@@ -52,7 +52,7 @@ pub struct Secret {
     #[serde(default)]
     pub source_path: Option<String>,
     #[serde(default)]
-    pub legacy_file: bool,
+    pub materialize: bool,
 }
 
 impl Secret {
