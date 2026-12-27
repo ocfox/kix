@@ -12,7 +12,7 @@
 let
   hostPubkey = lib.removeSuffix "\n" (builtins.readFile ./fixtures/host.pub);
   secretFile = ./fixtures/test.age;
-  materializedSecretFile = ./fixtures/early.age;
+  materializedSecretFile = ./fixtures/mat.age;
   payload = "s3cr3t-payload";
   materializedPayload = "early-payload";
 in
@@ -121,7 +121,8 @@ in
     machine.succeed("systemctl is-active kix-cred-consumer.service")
     machine.succeed("systemctl is-active kix-mat-consumer.service")
 
-    # Verify socket permissions and zero global plaintext for credential secret.
+    # Verify socket permissions, traversable parent dir, and zero global plaintext for credential secret.
+    assert machine.succeed("stat -c %a /run/kix").strip() == "755"
     assert machine.succeed("stat -c %U:%G:%a /run/kix/sock").strip() == "root:root:700"
     assert machine.succeed("stat -c %U:%G:%a /run/kix/sock/test").strip() == "root:root:600"
     machine.succeed("test ! -e /run/kix/files/test")
