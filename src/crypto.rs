@@ -171,7 +171,7 @@ fn parse_identities_bytes(
 
     if data.starts_with(b"-----BEGIN") {
         bail!(
-            "SSH private keys are not supported in kix v2 (non-PQ legacy format); \
+            "SSH private keys are not supported in kix (non-PQ legacy format); \
              use an age1pq1 identity (age-keygen -pq) or an age plugin"
         );
     }
@@ -190,7 +190,7 @@ fn parse_identities_bytes(
             ids.push(LoadedIdentity::Plugin { identity: id });
         } else if line.starts_with("AGE-SECRET-KEY-1") {
             bail!(
-                "line {}: classic X25519 identity is not supported in kix v2; use age-keygen -pq",
+                "line {}: classic X25519 identity is not supported in kix; use age-keygen -pq",
                 idx + 1
             );
         } else if line.starts_with("age1") {
@@ -236,7 +236,7 @@ pub fn parse_host_key_identities(path: &Path) -> Result<Vec<Box<dyn Identity + S
         Zeroizing::new(fs::read(path).with_context(|| format!("reading host key {path:?}"))?);
     if data.starts_with(b"-----BEGIN") {
         bail!(
-            "SSH host key {path:?} is not supported in kix v2; use age-keygen -pq or age-plugin-tpm"
+            "SSH host key {path:?} is not supported in kix; use age-keygen -pq or age-plugin-tpm"
         );
     }
 
@@ -278,7 +278,7 @@ pub fn parse_recipient(s: &str, callbacks: KixCallbacks) -> Result<Box<dyn Recip
     }
     if s.starts_with("age1tag1") {
         bail!(
-            "classic (non-PQ) age1tag1 recipient is disabled in kix v2: {s:?}\n\
+            "classic (non-PQ) age1tag1 recipient is disabled in kix: {s:?}\n\
              use an age1pq1/age1tagpq1 recipient, or for age-plugin-yubikey use the \
              plugin recipient (age1yubikey1...) printed under \"Legacy recipient\""
         );
@@ -291,9 +291,7 @@ pub fn parse_recipient(s: &str, callbacks: KixCallbacks) -> Result<Box<dyn Recip
             .map_err(|e| anyhow!("resolving plugin for recipient {s:?}: {e}"))?;
         return Ok(Box::new(r));
     }
-    bail!(
-        "unsupported recipient (kix v2 requires age1pq1, age1tagpq1, or a plugin recipient): {s:?}"
-    )
+    bail!("unsupported recipient (kix requires age1pq1, age1tagpq1, or a plugin recipient): {s:?}")
 }
 
 pub fn encrypt_age(plaintext: &[u8], recipients: &[Box<dyn Recipient + Send>]) -> Result<Vec<u8>> {

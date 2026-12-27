@@ -1,6 +1,6 @@
 # kix Manual
 
-Reference documentation for `kix` v2 (Rust, systemd socket-activated credentials). Native non-PQ formats (SSH, X25519, `age1tag1`) are disabled; external `age-plugin-*` keys inherit the plugin's own cryptography.
+Reference documentation for `kix` (Rust, systemd socket-activated credentials). Native non-PQ formats (SSH, X25519, `age1tag1`) are disabled; external `age-plugin-*` keys inherit the plugin's own cryptography.
 
 ## Quickstart (existing NixOS flake)
 
@@ -117,7 +117,7 @@ Default `kix.hostKeys` already points at `/var/lib/kix/host.key` (`0600 root:roo
 > **Optional: TPM2 host keys (`age-plugin-tpm`).**
 > Only useful if you want motherboard binding on a host without LUKS full-disk encryption; it uses classic P-256 (not PQ), adds plugin latency/breakage risk, and offers little extra protection over LUKS against live root compromise.
 >
-> To use it, enable `security.tpm2.enable = true`, add `kix.plugins = [ pkgs.age-plugin-tpm ]`, and pass `--tpm-recipient` (1.0.1 defaults to `age1tag1...`, which `kix` v2 rejects):
+> To use it, enable `security.tpm2.enable = true`, add `kix.plugins = [ pkgs.age-plugin-tpm ]`, and pass `--tpm-recipient` (1.0.1 defaults to `age1tag1...`, which `kix` rejects):
 > ```sh
 > age-plugin-tpm --generate -o /var/lib/kix/host.key
 > age-plugin-tpm --tpm-recipient --convert /var/lib/kix/host.key > secrets/hosts/<host>.pub
@@ -128,7 +128,7 @@ Default `kix.hostKeys` already points at `/var/lib/kix/host.key` (`0600 root:roo
 
 `age` requires every recipient in a single ciphertext to share the same label set (e.g. `postquantum` for `age1pq1...`, vs empty/classic labels for `age-plugin-yubikey`).
 
-- **`extraRecipients`** must match `flake.kix.identity`'s label set (for example, a second YubiKey alongside a YubiKey admin identity). For `age-plugin-yubikey`, use the `age1yubikey1...` plugin recipient printed under `Legacy recipient` (classic native `age1tag1...` recipients are disabled in `kix` v2).
+- **`extraRecipients`** must match `flake.kix.identity`'s label set (for example, a second YubiKey alongside a YubiKey admin identity). For `age-plugin-yubikey`, use the `age1yubikey1...` plugin recipient printed under `Legacy recipient` (classic native `age1tag1...` recipients are disabled in `kix`).
 - **Host caches** are encrypted separately per host, so admin (`age-plugin-yubikey`), PQ hosts (`age1pq1...`), and TPM2 hosts (`age1tpm1...`) mix freely in the same repository.
 
 ## Options Reference
@@ -208,7 +208,7 @@ Global flag: `--non-interactive` fails immediately instead of prompting for PINs
 ## Security Model
 
 - Sources and cache are committed and world-readable in `/nix/store`.
-- Native `kix` v2 keys (`age1pq1...`, `age1tagpq1...`) are post-quantum. External plugins inherit the plugin's cryptography: current `age-plugin-yubikey` (PIV) and `age-plugin-tpm` use **classic P-256**, not PQ. For committed source files in public/long-lived repos, weigh YubiKey's protection against live laptop key theft against a passphrase-protected `age-keygen -pq` key's quantum resistance.
+- Native `kix` keys (`age1pq1...`, `age1tagpq1...`) are post-quantum. External plugins inherit the plugin's cryptography: current `age-plugin-yubikey` (PIV) and `age-plugin-tpm` use **classic P-256**, not PQ. For committed source files in public/long-lived repos, weigh YubiKey's protection against live laptop key theft against a passphrase-protected `age-keygen -pq` key's quantum resistance.
 - On hosts with LUKS full-disk encryption, `age-plugin-tpm` offers minimal security gain over a `0600 root:root` software `age-keygen -pq` key (it does not protect against live root compromise).
 - Host `profile.json` omits `file` and `sourcePath`; source `.age` files never enter host closures.
 - `kix.service` runs as `root` (to read `0600 root:root` `hostKeys`) with `CapabilityBoundingSet = [ ]`, `AmbientCapabilities = [ ]`, `NoNewPrivileges`, `PrivateTmp`, `PrivateNetwork`, `ProtectSystem = "strict"`, `ProtectHome`, `ProtectControlGroups`, `ProtectKernelTunables`, `ProtectKernelModules`, `ProtectProc = "invisible"`, `ProcSubset = "pid"`, `MemoryDenyWriteExecute`, `RestrictSUIDSGID`, `LockPersonality`, `RestrictRealtime`, and `RestrictAddressFamilies = [ "AF_UNIX" ]`.
