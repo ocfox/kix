@@ -172,6 +172,7 @@ in
       seal = pkgs.writeShellApplication {
         name = "kix-seal";
         runtimeInputs = [ pkgs.git ];
+        passthru.manifest = sealManifest;
         text = ''
           ${enterFlake}
           exec ${lib.getExe kix} seal --manifest ${sealManifest} "$@"
@@ -188,32 +189,51 @@ in
       };
 
       # Resolves bare secret names in Rust via --secrets-dir when inside the git
-      # repo; supports piped stdin directly. Intercepts --seal to invoke kix-seal
-      # without forcing node evaluation on kix-edit itself.
+      # repo; supports piped stdin directly. When --seal is passed (before --),
+      # lazily builds kix-seal.manifest and hands it to `kix edit --seal` so
+      # sealing happens in memory without a second hardware token touch or
+      # forcing node evaluation on plain `kix-edit`.
       edit = pkgs.writeShellApplication {
         name = "kix-edit";
         runtimeInputs = [ pkgs.git ];
         text = ''
           do_seal=0
+          end_of_opts=0
           args=()
           for arg in "$@"; do
-            if [ "$arg" = "--seal" ]; then
+            if [ "$end_of_opts" -eq 0 ] && [ "$arg" = "--" ]; then
+              end_of_opts=1
+              args+=("$arg")
+            elif [ "$end_of_opts" -eq 0 ] && [ "$arg" = "--seal" ]; then
               do_seal=1
             else
               args+=("$arg")
             fi
           done
 
+          root=""
+          dir_args=()
           if root="$(git rev-parse --show-toplevel 2>/dev/null)"; then
             root="$root/${flakeSubdir}"
-            args+=(--secrets-dir "$root/${lib.removePrefix "./" cfg.secretsDir}")
+            dir_args=(--secrets-dir "$root/${lib.removePrefix "./" cfg.secretsDir}")
           fi
-
-          ${lib.getExe kix} edit --manifest ${editManifest} "''${args[@]}"
 
           if [ "$do_seal" -eq 1 ]; then
-            exec nix run .#kix-seal
+            if [ -z "$root" ]; then
+              echo "kix: --seal requires running inside the flake's git repository" >&2
+              exit 1
+            fi
+            if [ ! -e "$root/flake.nix" ]; then
+              echo "kix: no flake.nix in $root" >&2
+              echo "kix: paths resolve against the flake this command was built from" >&2
+              exit 1
+            fi
+            cd "$root"
+            manifest="$(nix build --no-link --print-out-paths ".#kix-seal.manifest")"
+            exec ${lib.getExe kix} edit --manifest "$manifest" --seal "''${dir_args[@]}" "''${args[@]}"
           fi
+
+          exec ${lib.getExe kix} edit --manifest ${editManifest} "''${dir_args[@]}" "''${args[@]}"
         '';
       };
     in
