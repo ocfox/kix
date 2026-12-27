@@ -1,6 +1,6 @@
 # kix Manual
 
-Reference documentation for `kix` (NixOS secrets via `age` and systemd socket-activated credentials). Native non-PQ formats (SSH, X25519, `age1tag1`) are disabled; external `age-plugin-*` keys inherit the plugin's own cryptography.
+Reference documentation for `kix` (NixOS secrets via `age` and systemd credentials). Native non-PQ formats (SSH, X25519, `age1tag1`) are disabled; external `age-plugin-*` keys inherit the plugin's own cryptography.
 
 ## Quickstart (existing NixOS flake)
 
@@ -69,9 +69,11 @@ Wire `kix` into your `flake-parts` flake and import `config.flake.kix.nixosModul
 1. **Source secrets** (`flake.kix.secretsDir`, committed): `.age` files encrypted to your admin identity plus `flake.kix.extraRecipients`.
 2. **Sealed cache** (`flake.kix.cache/<host>/<id>-<sha256>`, committed): `kix-seal` decrypts each distinct source secret once and re-encrypts it for each host in parallel.
 3. **Runtime delivery**:
-   - `kix.socket` is owned by PID 1 and creates `0700 root:root` `/run/kix/` with `0600 root:root` per-secret sockets `/run/kix/<id>`.
-   - `kix.service` (`kix serve`) activates lazily on first connect, checks `SO_PEERCRED` (`uid == 0`), decrypts in memory, writes plaintext to PID 1's `$CREDENTIALS_DIRECTORY`, and exits after 30s idle.
-   - `kix.socket` restarts when `cacheInStore` / `profileFile` changes so a warm `kix.service` never serves stale entries.
+   - `kix.service` (`oneshot`, `RemainAfterExit=true`) runs before `sysinit.target` and `sysinit-reactivation.target`, decrypts sealed secrets in memory, and atomically writes them onto declaratively mounted `noswap` tmpfs:
+     - `kix.credstoreDir` (`/run/credstore`, `0700 root:root`) for native `LoadCredential=` consumers.
+     - `kix.filesDir` (`/run/kix-files`, `0751 root:root`, mounted only when any secret sets `materialize = true`) for filesystem-path or non-root user consumers.
+   - Tracks managed output paths in `/run/kix/synced.json` so removed secrets are deleted cleanly on `switch` without touching files owned by other tools.
+   - No resident daemon or `AF_UNIX` sockets; exits immediately after syncing.
 4. **Build gate**: `system.checks` runs `kix check` against `adminProfile` so unsealed secrets fail the build without leaking source `.age` paths into the host closure.
 
 ## Keys & Plugins
@@ -149,15 +151,15 @@ Default `kix.hostKeys` already points at `/var/lib/kix/host.key` (`0600 root:roo
 | Option | Default | Description |
 | :--- | :--- | :--- |
 | `hostPubkey` | `<secretsDir>/hosts/<host>.pub` | `age1pq1...` / `age1tagpq1...` / plugin recipient (auto-discovered if present). |
-| `hostKeys` | `[ { path = "/var/lib/kix/host.key"; } ]` | Private keys tried lazily by `kix.service`. |
+| `hostKeys` | `[ { path = "/var/lib/kix/host.key"; } ]` | Private keys tried by `kix.service` when syncing secrets. |
 | `plugins` | `[ ]` | Plugin packages added to `kix.service`'s `PATH`. |
-| `socketDir` | `"/run/kix"` | Directory holding `0600` per-secret sockets. |
-| `filesDir` | `"/run/kix-files"` | Declarative `systemd.mounts` `tmpfs,noswap` mount point for `materialize = true`. |
-| `filesTmpfsSize` | `"16M"` | Size limit of the `noswap` `tmpfs`. |
+| `credstoreDir` | `"/run/credstore"` | Declarative `systemd.mounts` `tmpfs,noswap` mount point (`0700 root:root`) for `LoadCredential=` secrets. |
+| `filesDir` | `"/run/kix-files"` | Declarative `systemd.mounts` `tmpfs,noswap` mount point (`0751 root:root`) for `materialize = true`. |
+| `filesTmpfsSize` | `"16M"` | Size limit of the `noswap` `tmpfs` mounts. |
 
 ### Per-secret options (`kix.secrets.<id>`)
 
-Secret IDs must match `[A-Za-z0-9._-]+` and keep `${kix.socketDir}/${id}` under 108 bytes (`AF_UNIX` `sun_path` limit). Prefer one secret per ID; if two hosts reuse an ID with different `file` paths, `seal` keeps them separate by source path.
+Secret IDs must match `[A-Za-z0-9._-]+`. Prefer one secret per ID; if two hosts reuse an ID with different `file` paths, `seal` keeps them separate by source path.
 
 | Option | Default | Description |
 | :--- | :--- | :--- |
@@ -167,17 +169,16 @@ Secret IDs must match `[A-Za-z0-9._-]+` and keep `${kix.socketDir}/${id}` under 
 | `owner` | `"root"` | Owner user when `materialize = true`. |
 | `group` | owner's primary group or `"root"` | Owner group when `materialize = true`. |
 | `mode` | `"0400"` | Octal mode (`0000`–`0777`) when `materialize = true`. |
-| `socket` | *(read-only)* | `${kix.socketDir}/${id}`. |
 | `digest` | *(read-only)* | Public SHA-256 hex digest of the sealed cache entry. |
 | `path` | *(read-only)* | `${kix.filesDir}/${name}` (throws at eval time unless `materialize = true`). |
 
 ### Systemd helper (`systemd.services.<unit>.kixCredentials`)
 
-Maps credential names inside `$CREDENTIALS_DIRECTORY` to secret IDs, automatically registering the secret, wiring `serviceConfig.LoadCredential`, and appending `digest` to `restartTriggers` — no separate `kix.secrets.<id> = { };` needed.
+Maps credential names inside `$CREDENTIALS_DIRECTORY` to secret IDs, automatically registering the secret, wiring `serviceConfig.LoadCredential`, ordering after `kix.service`, and appending `digest` to `restartTriggers` — no separate `kix.secrets.<id> = { };` needed.
 
 ### Materialized file bridge (`materialize = true`)
 
-Use only for upstream NixOS modules that cannot read `LoadCredential=` sockets (`EnvironmentFile=`, `passwordFile`, `privateKeyFile`). Materialized units run before `sysinit.target` and `sysinit-reactivation.target`, so consumers need no extra `requires`/`after` lines:
+Use for user services or upstream NixOS modules that cannot read `LoadCredential=` (`EnvironmentFile=`, `passwordFile`, `privateKeyFile`). `kix.service` runs before `sysinit.target` and `sysinit-reactivation.target`, so consumers need no extra `requires`/`after` lines:
 
 ```nix
 kix.secrets.acme-dns = {
@@ -211,7 +212,7 @@ Global flag: `--non-interactive` fails immediately instead of prompting for PINs
 - Native `kix` keys (`age1pq1...`, `age1tagpq1...`) are post-quantum. External plugins inherit the plugin's cryptography: current `age-plugin-yubikey` (PIV) and `age-plugin-tpm` use **classic P-256**, not PQ. For committed source files in public/long-lived repos, weigh YubiKey's protection against live laptop key theft against a passphrase-protected `age-keygen -pq` key's quantum resistance.
 - On hosts with LUKS full-disk encryption, `age-plugin-tpm` offers minimal security gain over a `0600 root:root` software `age-keygen -pq` key (it does not protect against live root compromise).
 - Host `profile.json` omits `file` and `sourcePath`; source `.age` files never enter host closures.
-- `kix.service` runs as `root` (to read `0600 root:root` `hostKeys`) with empty capabilities, `NoNewPrivileges`, `PrivateTmp`, `PrivateNetwork`, `ProtectSystem = "strict"`, `ProtectHome`, `MemoryDenyWriteExecute`, and `RestrictAddressFamilies = [ "AF_UNIX" ]` (see `nix/nixos-module.nix` for the full sandbox config).
-- Sockets live in `0700 root:root` `/run/kix` with mode `0600 root:root` and `SO_PEERCRED` (`uid == 0`) verification.
+- `kix.service` runs as `root` (to read `0600 root:root` `hostKeys`) with `NoNewPrivileges`, `PrivateTmp`, `PrivateNetwork`, `ProtectSystem = "strict"`, `ProtectHome`, `MemoryDenyWriteExecute`, and `RestrictAddressFamilies = [ "AF_UNIX" ]`; `CAP_CHOWN` is granted only when non-root `materialize = true` secrets are declared (see `nix/nixos-module.nix` for the full sandbox config).
+- Credentials live in `0700 root:root` `/run/credstore` (`noswap` tmpfs, mode `0400 root:root`); materialized files live in separate `0751 root:root` `/run/kix-files` (`noswap` tmpfs).
 - `kix-edit` cannot prevent your editor from writing swap, undo, or backup files to disk.
 - Losing `flake.kix.identity` with `extraRecipients = [ ]` means every source secret must be regenerated; per-host sealed entries cannot recover the sources.

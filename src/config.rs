@@ -53,6 +53,22 @@ pub struct Secret {
     pub source_path: Option<String>,
     #[serde(default)]
     pub materialize: bool,
+    #[serde(default = "default_mode")]
+    pub mode: String,
+    #[serde(default = "default_root")]
+    pub owner: String,
+    #[serde(default = "default_root")]
+    pub group: String,
+    #[serde(default)]
+    pub path: String,
+}
+
+fn default_mode() -> String {
+    "0400".to_owned()
+}
+
+fn default_root() -> String {
+    "root".to_owned()
 }
 
 impl Secret {

@@ -34,9 +34,6 @@ let
     if lib.length matches == 1 then lib.removePrefix prefix (builtins.head matches) else "";
 
   # Secrets explicitly declared with `materialize = true`.
-  # Intentionally derived ONLY from `cfg.secrets` (never `config.systemd.services`)
-  # so dynamic `kix-file-<id>` unit keys never form an evaluation cycle with
-  # `kixCredentials` collection below.
   materializedSecrets = lib.filterAttrs (_: s: s.materialize) cfg.secrets;
   hasMaterialized = materializedSecrets != { };
 
@@ -45,11 +42,7 @@ let
   credentialSecretIds = lib.unique (
     lib.flatten (
       lib.mapAttrsToList (
-        unit: svc:
-        if unit == "kix" || lib.hasPrefix "kix-file-" unit then
-          [ ]
-        else
-          lib.attrValues (svc.kixCredentials or { })
+        unit: svc: if unit == "kix" then [ ] else lib.attrValues (svc.kixCredentials or { })
       ) config.systemd.services
     )
   );
@@ -167,16 +160,10 @@ let
         default = false;
         description = ''
           Materialize this secret to a file on a declaratively mounted noswap
-          tmpfs before `sysinit.target`. Enable only for upstream modules that
-          cannot load credentials from an AF_UNIX socket via `LoadCredential=`.
+          tmpfs (`kix.filesDir`) before `sysinit.target`. Enable only for
+          consumers that cannot use `LoadCredential=` (such as user services
+          or upstream options requiring a filesystem path).
         '';
-      };
-
-      socket = mkOption {
-        type = types.str;
-        readOnly = true;
-        default = "${cfg.socketDir}/${submod.config._module.args.name}";
-        description = "AF_UNIX credential socket path owned by `kix.socket` (mode 0600 root:root).";
       };
 
       digest = mkOption {
@@ -264,7 +251,7 @@ in
         default = [ { path = "/var/lib/kix/host.key"; } ];
         description = ''
           Host private keys (PQ `AGE-SECRET-KEY-PQ-1...` or plugin identity such
-          as `age-plugin-tpm`) tried lazily when `kix.service` serves a credential request.
+          as `age-plugin-tpm`) tried by `kix.service` when syncing secrets.
         '';
       };
 
@@ -275,22 +262,22 @@ in
         description = "Additional age plugin packages exposed on `kix.service`'s `PATH`.";
       };
 
-      socketDir = mkOption {
+      credstoreDir = mkOption {
         type = absoluteNoTrailingSlash;
-        default = "/run/kix";
-        description = "Directory holding per-secret 0600 AF_UNIX credential sockets.";
+        default = "/run/credstore";
+        description = "Declarative noswap tmpfs mount point (0700 root:root) for `LoadCredential=` secrets.";
       };
 
       filesDir = mkOption {
         type = absoluteNoTrailingSlash;
         default = "/run/kix-files";
-        description = "Declarative noswap tmpfs mount point for secrets with `materialize = true`.";
+        description = "Declarative noswap tmpfs mount point (0751 root:root) for secrets with `materialize = true`.";
       };
 
       filesTmpfsSize = mkOption {
         type = types.str;
         default = "16M";
-        description = "Maximum size of the noswap tmpfs mounted at `kix.filesDir`.";
+        description = "Maximum size of the noswap tmpfs mounts used by kix.";
       };
 
       secrets = mkOption {
@@ -401,8 +388,10 @@ in
           };
 
           config = lib.mkIf (svc.config.kixCredentials != { }) {
+            wants = [ "kix.service" ];
+            after = [ "kix.service" ];
             serviceConfig.LoadCredential = lib.mapAttrsToList (
-              credName: secretId: "${credName}:${cfg.socketDir}/${secretId}"
+              credName: secretId: "${credName}:${cfg.credstoreDir}/${secretId}"
             ) svc.config.kixCredentials;
             restartTriggers = lib.filter (d: d != "") (
               lib.mapAttrsToList (_: digestFor) svc.config.kixCredentials
@@ -421,65 +410,14 @@ in
         pkgs.runCommandLocal "kix-seal-check-${config.networking.hostName}" { }
           "${lib.getExe cfg.package} check --profile ${cfg.internal.adminProfileFile} > $out";
 
-      # Ordered before sysinit.target & sysinit-reactivation.target so upstream
-      # consumers never need manual requires/after boilerplate on file units.
-      # Only generated for secrets that explicitly set `materialize = true`.
-      fileServices = lib.mapAttrs' (
-        id: s:
-        lib.nameValuePair "kix-file-${id}" {
-          description = "Materialize kix secret ${id} onto noswap tmpfs";
-          wantedBy = [ "sysinit.target" ];
-          requiredBy = [ "sysinit-reactivation.target" ];
-          wants = [ "kix.socket" ];
-          after = [
-            "kix.socket"
-            "local-fs.target"
-          ]
-          ++ lib.optionals (s.owner != "root" || s.group != "root") [
-            "systemd-sysusers.service"
-            "userborn.service"
-          ];
-          before = [
-            "sysinit.target"
-            "sysinit-reactivation.target"
-          ];
-          unitConfig = {
-            DefaultDependencies = "no";
-            RequiresMountsFor = [ cfg.filesDir ];
-          };
-          restartTriggers = lib.optional (s.digest != "") s.digest;
-          serviceConfig = {
-            Type = "oneshot";
-            RemainAfterExit = true;
-            ExecStart = lib.concatStringsSep " " [
-              (lib.getExe cfg.package)
-              "materialize"
-              "--socket"
-              (lib.escapeShellArg s.socket)
-              "--dest"
-              (lib.escapeShellArg s.path)
-              "--mode"
-              (lib.escapeShellArg s.mode)
-              "--owner"
-              (lib.escapeShellArg s.owner)
-              "--group"
-              (lib.escapeShellArg s.group)
-            ];
-          };
-        }
-      ) materializedSecrets;
-
-      invalidSecretIds = lib.filter (
-        id: builtins.match "[A-Za-z0-9._-]+" id == null || lib.stringLength "${cfg.socketDir}/${id}" >= 108
-      ) allSecretIds;
+      invalidSecretIds = lib.filter (id: builtins.match "[A-Za-z0-9._-]+" id == null) allSecretIds;
     in
     {
       assertions =
         map (id: {
           assertion = false;
           message = ''
-            Invalid kix secret ID "${id}": must match [A-Za-z0-9._-]+ and keep
-            "${cfg.socketDir}/${id}" shorter than 108 bytes (AF_UNIX sun_path limit).
+            Invalid kix secret ID "${id}": must match [A-Za-z0-9._-]+.
           '';
         }) invalidSecretIds
         ++ lib.optional hasNonRootMaterialized {
@@ -498,10 +436,21 @@ in
 
       system.checks = lib.optional hasAnySecrets checkSealed;
 
-      # Declarative noswap tmpfs (Linux >= 6.4), only mounted when at least one
-      # secret explicitly sets `materialize = true`.
-      systemd.mounts = lib.mkIf hasMaterialized [
-        {
+      # Declarative noswap tmpfs mounts (Linux >= 6.4):
+      # - credstoreDir (0700 root:root) backs native `LoadCredential=` consumers.
+      # - filesDir (0751 root:root) is mounted only when `materialize = true` is used.
+      systemd.mounts =
+        lib.optional hasAnySecrets {
+          description = "kix noswap tmpfs for systemd credentials";
+          what = "tmpfs";
+          where = cfg.credstoreDir;
+          type = "tmpfs";
+          options = "noswap,size=${cfg.filesTmpfsSize},mode=0700,nosuid,nodev";
+          wantedBy = [ "local-fs.target" ];
+          before = [ "local-fs.target" ];
+          unitConfig.DefaultDependencies = "no";
+        }
+        ++ lib.optional hasMaterialized {
           description = "kix noswap tmpfs for materialized secrets";
           what = "tmpfs";
           where = cfg.filesDir;
@@ -510,67 +459,71 @@ in
           wantedBy = [ "local-fs.target" ];
           before = [ "local-fs.target" ];
           unitConfig.DefaultDependencies = "no";
-        }
-      ];
+        };
 
-      # Static unit keys (`kix`) keep the module DAG cycle-free while
-      # auto-collecting secrets from `systemd.services.<unit>.kixCredentials`.
-      systemd.sockets.kix = {
+      systemd.services.kix = {
         enable = hasAnySecrets;
-        description = "kix per-secret AF_UNIX credential sockets";
+        description = "Decrypt kix secrets onto noswap tmpfs";
         wantedBy = [ "sysinit.target" ];
         requiredBy = [ "sysinit-reactivation.target" ];
-        after = [ "local-fs.target" ];
+        after = [
+          "local-fs.target"
+        ]
+        ++ lib.optionals hasNonRootMaterialized [
+          "systemd-sysusers.service"
+          "userborn.service"
+        ];
         before = [
           "sysinit.target"
           "sysinit-reactivation.target"
         ];
-        unitConfig.DefaultDependencies = "no";
-        listenStreams = map (id: "${cfg.socketDir}/${id}") allSecretIds;
+        unitConfig = {
+          DefaultDependencies = "no";
+          RequiresMountsFor = [ cfg.credstoreDir ] ++ lib.optional hasMaterialized cfg.filesDir;
+        };
         restartTriggers = [ profileFile ];
-        socketConfig = {
-          SocketMode = "0600";
-          DirectoryMode = "0700";
-          Accept = false;
-          RemoveOnStop = true;
+        path = cfg.plugins;
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+          RuntimeDirectory = "kix";
+          RuntimeDirectoryMode = "0700";
+          RuntimeDirectoryPreserve = "yes";
+          ExecStart = lib.concatStringsSep " " [
+            (lib.getExe cfg.package)
+            "sync"
+            "--profile"
+            profileFile
+            "--credstore-dir"
+            (lib.escapeShellArg cfg.credstoreDir)
+            "--state-file"
+            "/run/kix/synced.json"
+          ];
+
+          # Hardening: only reads hostKeys and writes sealed secrets to tmpfs.
+          NoNewPrivileges = true;
+          PrivateTmp = true;
+          PrivateNetwork = true;
+          ProtectSystem = "strict";
+          ProtectHome = true;
+          ProtectControlGroups = true;
+          ProtectKernelTunables = true;
+          ProtectKernelModules = true;
+          ProtectProc = "invisible";
+          ProcSubset = "pid";
+          MemoryDenyWriteExecute = true;
+          RestrictSUIDSGID = true;
+          LockPersonality = true;
+          RestrictRealtime = true;
+          RestrictAddressFamilies = [ "AF_UNIX" ];
+          ReadWritePaths = [
+            "/run/kix"
+            cfg.credstoreDir
+          ]
+          ++ lib.optional hasMaterialized cfg.filesDir;
+          CapabilityBoundingSet = lib.optionals hasNonRootMaterialized [ "CAP_CHOWN" ];
+          AmbientCapabilities = lib.optionals hasNonRootMaterialized [ "CAP_CHOWN" ];
         };
       };
-
-      systemd.services = {
-        kix = {
-          enable = hasAnySecrets;
-          description = "kix per-secret AF_UNIX credential provider";
-          requires = [ "kix.socket" ];
-          after = [ "kix.socket" ];
-          unitConfig.DefaultDependencies = "no";
-          path = cfg.plugins;
-          serviceConfig = {
-            Type = "simple";
-            ExecStart = "${lib.getExe cfg.package} serve --profile ${profileFile}";
-            Restart = "on-failure";
-            RestartSec = "1s";
-
-            # Hardening: only reads hostKeys and serves inherited AF_UNIX sockets.
-            NoNewPrivileges = true;
-            PrivateTmp = true;
-            PrivateNetwork = true;
-            ProtectSystem = "strict";
-            ProtectHome = true;
-            ProtectControlGroups = true;
-            ProtectKernelTunables = true;
-            ProtectKernelModules = true;
-            ProtectProc = "invisible";
-            ProcSubset = "pid";
-            MemoryDenyWriteExecute = true;
-            RestrictSUIDSGID = true;
-            LockPersonality = true;
-            RestrictRealtime = true;
-            RestrictAddressFamilies = [ "AF_UNIX" ];
-            CapabilityBoundingSet = [ ];
-            AmbientCapabilities = [ ];
-          };
-        };
-      }
-      // fileServices;
     };
 }

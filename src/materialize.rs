@@ -1,20 +1,17 @@
 use std::ffi::CString;
 use std::fs::{self, Permissions};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
 use rustix::fs::{Gid, Uid, fchown};
 use tempfile::NamedTempFile;
-use zeroize::Zeroizing;
 
-/// Pulls one secret from `kix.socket` and atomically writes it to `dest_path`.
-/// The `tmpfs,noswap` mount itself is managed declaratively by `systemd.mounts`.
-pub fn run_materialize(
-    socket_path: &str,
+/// Atomically installs `plaintext` at `dest_path` with exact mode and ownership.
+pub fn write_secret_file(
     dest_path: &str,
+    plaintext: &[u8],
     mode_str: &str,
     owner: &str,
     group: &str,
@@ -22,13 +19,6 @@ pub fn run_materialize(
     let perm = parse_permissions(mode_str)?;
     let uid = lookup_uid(owner)?;
     let gid = lookup_gid(group)?;
-
-    let mut stream = UnixStream::connect(socket_path)
-        .with_context(|| format!("connecting to kix socket {socket_path:?}"))?;
-    let mut plain = Zeroizing::new(Vec::new());
-    stream
-        .read_to_end(&mut plain)
-        .with_context(|| format!("reading credential from {socket_path:?}"))?;
 
     let dest = Path::new(dest_path);
     let parent = dest
@@ -39,7 +29,7 @@ pub fn run_materialize(
 
     let mut tmp = NamedTempFile::new_in(parent)
         .with_context(|| format!("creating temp file in {parent:?}"))?;
-    tmp.write_all(&plain)
+    tmp.write_all(plaintext)
         .with_context(|| format!("writing plaintext for {dest:?}"))?;
     tmp.as_file()
         .set_permissions(Permissions::from_mode(perm))
@@ -50,7 +40,6 @@ pub fn run_materialize(
         .map_err(|e| e.error)
         .with_context(|| format!("installing {dest:?}"))?;
 
-    eprintln!("kix: materialized {}", dest.display());
     Ok(())
 }
 

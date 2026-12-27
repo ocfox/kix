@@ -5,8 +5,8 @@ mod edit;
 mod materialize;
 mod recipients;
 mod seal;
-mod serve;
 mod status;
+mod sync;
 
 use std::path::PathBuf;
 
@@ -78,29 +78,17 @@ enum Commands {
         #[arg(short, long)]
         profile: String,
     },
-    /// Serve per-secret AF_UNIX credential sockets inherited from systemd socket activation
-    Serve {
-        /// Profile of the host to serve
+    /// Decrypt host secrets atomically onto noswap tmpfs (/run/credstore and materialized paths)
+    Sync {
+        /// Profile of the host to sync
         #[arg(short, long)]
         profile: String,
-    },
-    /// Pull a secret from kix.socket and materialize it onto the declaratively mounted noswap tmpfs
-    Materialize {
-        /// Path to the kix AF_UNIX socket for this secret
-        #[arg(long)]
-        socket: String,
-        /// Destination file path on the noswap tmpfs
-        #[arg(long)]
-        dest: String,
-        /// Octal file mode (e.g. 0400)
-        #[arg(long, default_value = "0400")]
-        mode: String,
-        /// Owner username or numeric UID
-        #[arg(long, default_value = "root")]
-        owner: String,
-        /// Group name or numeric GID
-        #[arg(long, default_value = "root")]
-        group: String,
+        /// Destination credstore directory (0700 root:root)
+        #[arg(long, default_value = "/run/credstore")]
+        credstore_dir: String,
+        /// State file tracking previously managed files for stale cleanup
+        #[arg(long, default_value = "/run/kix/synced.json")]
+        state_file: String,
     },
 }
 
@@ -141,14 +129,11 @@ fn main() {
             non_interactive: ni,
         }),
         Commands::Check { profile } => check::run_check(&profile),
-        Commands::Serve { profile } => serve::run_serve(&profile),
-        Commands::Materialize {
-            socket,
-            dest,
-            mode,
-            owner,
-            group,
-        } => materialize::run_materialize(&socket, &dest, &mode, &owner, &group),
+        Commands::Sync {
+            profile,
+            credstore_dir,
+            state_file,
+        } => sync::run_sync(&profile, &credstore_dir, &state_file),
     };
 
     if let Err(err) = res {
