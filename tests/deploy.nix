@@ -1,5 +1,5 @@
 # Seals secrets at build time with post-quantum age keys, then boots a NixOS
-# machine running kix v2 with systemd socket activation:
+# machine running kix with systemd socket activation:
 # - Primary path: `systemd.services.<unit>.kixCredentials` auto-registers the
 #   secret without a separate `kix.secrets.<id> = { };` declaration.
 # - `kix.socket` owns 0600 AF_UNIX sockets; `kix.service` activates lazily on
@@ -17,7 +17,7 @@ let
   materializedPayload = "early-payload";
 in
 {
-  name = "kix-v2-socket";
+  name = "kix-socket";
 
   nodes.machine =
     { config, pkgs, ... }:
