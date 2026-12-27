@@ -121,23 +121,23 @@ in
     machine.succeed("systemctl is-active kix-cred-consumer.service")
     machine.succeed("systemctl is-active kix-mat-consumer.service")
 
-    # Verify socket permissions, traversable parent dir, and zero global plaintext for credential secret.
-    assert machine.succeed("stat -c %a /run/kix").strip() == "755"
-    assert machine.succeed("stat -c %U:%G:%a /run/kix/sock").strip() == "root:root:700"
-    assert machine.succeed("stat -c %U:%G:%a /run/kix/sock/test").strip() == "root:root:600"
-    machine.succeed("test ! -e /run/kix/files/test")
+    # Verify socket permissions and zero global plaintext for credential secret.
+    assert machine.succeed("stat -c %U:%G:%a /run/kix").strip() == "root:root:700"
+    assert machine.succeed("stat -c %U:%G:%a /run/kix/test").strip() == "root:root:600"
+    machine.succeed("test ! -e /run/kix-files/test")
 
     # Verify non-root user cannot connect to credential socket.
     machine.fail(
-        "su -s /bin/sh kixtest -c \"python3 -c 'import socket; s=socket.socket(socket.AF_UNIX); s.connect(\\\"/run/kix/sock/test\\\")'\""
+        "su -s /bin/sh kixtest -c \"python3 -c 'import socket; s=socket.socket(socket.AF_UNIX); s.connect(\\\"/run/kix/test\\\")'\""
     )
 
     # Verify materialized file lives on the declaratively mounted noswap tmpfs.
-    mount_line = machine.succeed("grep ' /run/kix/files ' /proc/self/mountinfo")
+    mount_line = machine.succeed("grep ' /run/kix-files ' /proc/self/mountinfo")
     assert " - tmpfs " in mount_line, f"expected tmpfs mount, got: {mount_line}"
     assert "noswap" in mount_line, f"expected noswap option, got: {mount_line}"
-    assert machine.succeed("stat -c %U:%G:%a /run/kix/files/mat").strip() == "kixtest:kixtest:400"
-    assert machine.succeed("cat /run/kix/files/mat") == "${materializedPayload}"
+    assert machine.succeed("stat -c %U:%G:%a /run/kix-files").strip() == "root:root:751"
+    assert machine.succeed("stat -c %U:%G:%a /run/kix-files/mat").strip() == "kixtest:kixtest:400"
+    assert machine.succeed("cat /run/kix-files/mat") == "${materializedPayload}"
 
     # Verify stopping kix.service keeps kix.socket held by PID 1 and re-activates cleanly.
     machine.succeed("systemctl stop kix.service")

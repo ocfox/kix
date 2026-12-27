@@ -69,7 +69,7 @@ Wire `kix` into your `flake-parts` flake and import `config.flake.kix.nixosModul
 1. **Source secrets** (`flake.kix.secretsDir`, committed): `.age` files encrypted to your admin identity plus `flake.kix.extraRecipients`.
 2. **Sealed cache** (`flake.kix.cache/<host>/<id>-<sha256>`, committed): `kix-seal` decrypts each distinct source secret once and re-encrypts it for each host in parallel.
 3. **Runtime delivery**:
-   - `kix.socket` is owned by PID 1 and creates `0700 root:root` `/run/kix/sock/` with `0600 root:root` per-secret sockets `/run/kix/sock/<id>`.
+   - `kix.socket` is owned by PID 1 and creates `0700 root:root` `/run/kix/` with `0600 root:root` per-secret sockets `/run/kix/<id>`.
    - `kix.service` (`kix serve`) activates lazily on first connect, checks `SO_PEERCRED` (`uid == 0`), decrypts in memory, writes plaintext to PID 1's `$CREDENTIALS_DIRECTORY`, and exits after 30s idle.
    - `kix.socket` restarts when `cacheInStore` / `profileFile` changes so a warm `kix.service` never serves stale entries.
 4. **Build gate**: `system.checks` runs `kix check` against `adminProfile` so unsealed secrets fail the build without leaking source `.age` paths into the host closure.
@@ -151,8 +151,8 @@ Default `kix.hostKeys` already points at `/var/lib/kix/host.key` (`0600 root:roo
 | `hostPubkey` | `<secretsDir>/hosts/<host>.pub` | `age1pq1...` / `age1tagpq1...` / plugin recipient (auto-discovered if present). |
 | `hostKeys` | `[ { path = "/var/lib/kix/host.key"; } ]` | Private keys tried lazily by `kix.service`. |
 | `plugins` | `[ ]` | Plugin packages added to `kix.service`'s `PATH`. |
-| `socketDir` | `"/run/kix/sock"` | Directory holding `0600` per-secret sockets. |
-| `filesDir` | `"/run/kix/files"` | Declarative `systemd.mounts` `tmpfs,noswap` mount point for `materialize = true`. |
+| `socketDir` | `"/run/kix"` | Directory holding `0600` per-secret sockets. |
+| `filesDir` | `"/run/kix-files"` | Declarative `systemd.mounts` `tmpfs,noswap` mount point for `materialize = true`. |
 | `filesTmpfsSize` | `"16M"` | Size limit of the `noswap` `tmpfs`. |
 
 ### Per-secret options (`kix.secrets.<id>`)
@@ -212,6 +212,6 @@ Global flag: `--non-interactive` fails immediately instead of prompting for PINs
 - On hosts with LUKS full-disk encryption, `age-plugin-tpm` offers minimal security gain over a `0600 root:root` software `age-keygen -pq` key (it does not protect against live root compromise).
 - Host `profile.json` omits `file` and `sourcePath`; source `.age` files never enter host closures.
 - `kix.service` runs as `root` (to read `0600 root:root` `hostKeys`) with empty capabilities, `NoNewPrivileges`, `PrivateTmp`, `PrivateNetwork`, `ProtectSystem = "strict"`, `ProtectHome`, `MemoryDenyWriteExecute`, and `RestrictAddressFamilies = [ "AF_UNIX" ]` (see `nix/nixos-module.nix` for the full sandbox config).
-- Sockets live in `0700 root:root` `/run/kix/sock` with mode `0600 root:root` and `SO_PEERCRED` (`uid == 0`) verification.
+- Sockets live in `0700 root:root` `/run/kix` with mode `0600 root:root` and `SO_PEERCRED` (`uid == 0`) verification.
 - `kix-edit` cannot prevent your editor from writing swap, undo, or backup files to disk.
 - Losing `flake.kix.identity` with `extraRecipients = [ ]` means every source secret must be regenerated; per-host sealed entries cannot recover the sources.

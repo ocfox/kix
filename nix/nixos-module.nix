@@ -277,13 +277,13 @@ in
 
       socketDir = mkOption {
         type = absoluteNoTrailingSlash;
-        default = "/run/kix/sock";
+        default = "/run/kix";
         description = "Directory holding per-secret 0600 AF_UNIX credential sockets.";
       };
 
       filesDir = mkOption {
         type = absoluteNoTrailingSlash;
-        default = "/run/kix/files";
+        default = "/run/kix-files";
         description = "Declarative noswap tmpfs mount point for secrets with `materialize = true`.";
       };
 
