@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -40,7 +40,7 @@ impl Stamp {
                 continue;
             };
             match name {
-                "identity" => s.identity = value.to_owned(),
+                "identity" => value.clone_into(&mut s.identity),
                 "recipient" => s.extra.push(value.to_owned()),
                 _ => {}
             }
@@ -51,7 +51,6 @@ impl Stamp {
 
 struct Rewrite {
     source_path: String,
-    secret_ids: Vec<String>,
 }
 
 pub fn refresh_recipients(
@@ -71,7 +70,7 @@ pub fn refresh_recipients(
             write_stamp(&stamp_path, &want)?;
             return Ok(Vec::new());
         }
-        Err(e) => return Err(e).with_context(|| format!("reading {:?}", stamp_path)),
+        Err(e) => return Err(e).with_context(|| format!("reading {stamp_path:?}")),
     };
 
     let have = Stamp::parse(&data);
@@ -151,14 +150,14 @@ fn recipient_set(
 }
 
 fn plan_rewrites(profiles: &[Profile]) -> (Vec<Rewrite>, Vec<String>) {
-    let mut by_path: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut paths: BTreeSet<String> = BTreeSet::new();
     let mut foreign: Vec<String> = Vec::new();
 
     for p in profiles {
         for (id, s) in &p.secrets {
             match s.source_path.as_deref() {
                 Some(src) if !src.is_empty() => {
-                    by_path.entry(src.to_owned()).or_default().push(id.clone());
+                    paths.insert(src.to_owned());
                 }
                 _ => foreign.push(format!("{id} ({})", s.file)),
             }
@@ -168,16 +167,9 @@ fn plan_rewrites(profiles: &[Profile]) -> (Vec<Rewrite>, Vec<String>) {
     foreign.sort();
     foreign.dedup();
 
-    let plan = by_path
+    let plan = paths
         .into_iter()
-        .map(|(source_path, mut secret_ids)| {
-            secret_ids.sort();
-            secret_ids.dedup();
-            Rewrite {
-                source_path,
-                secret_ids,
-            }
-        })
+        .map(|source_path| Rewrite { source_path })
         .collect();
     (plan, foreign)
 }
@@ -194,27 +186,16 @@ fn decrypt_rewrites(
 
     for r in plan {
         let ct = ciphertexts
-            .get(&r.secret_ids[0])
-            .ok_or_else(|| anyhow::anyhow!("missing ciphertext for {:?}", r.secret_ids[0]))?;
-        let plain = match decrypt_age(ct, &primary) {
-            Ok(p) => p,
-            Err(primary_err) => {
-                if let Some(fb) = &fallback {
-                    match decrypt_age(ct, fb) {
-                        Ok(p) => p,
-                        Err(_) => {
-                            return Err(primary_err).with_context(|| {
-                                format!("decrypting {:?} for re-encryption", r.source_path)
-                            });
-                        }
-                    }
-                } else {
-                    return Err(primary_err).with_context(|| {
-                        format!("decrypting {:?} for re-encryption", r.source_path)
-                    });
-                }
-            }
-        };
+            .get(&r.source_path)
+            .ok_or_else(|| anyhow::anyhow!("missing ciphertext for {:?}", r.source_path))?;
+        let plain = decrypt_age(ct, &primary)
+            .or_else(|primary_err| {
+                fallback
+                    .as_deref()
+                    .and_then(|fb| decrypt_age(ct, fb).ok())
+                    .ok_or(primary_err)
+            })
+            .with_context(|| format!("decrypting {:?} for re-encryption", r.source_path))?;
         plaintexts.insert(r.source_path.clone(), plain);
     }
     Ok(plaintexts)
@@ -232,9 +213,7 @@ fn write_rewrites(
             .with_context(|| format!("re-encrypting {:?}", r.source_path))?;
         crate::edit::write_file_atomic(Path::new(&r.source_path), &reencrypted, 0o644)
             .with_context(|| format!("writing {:?}", r.source_path))?;
-        for id in &r.secret_ids {
-            ciphertexts.insert(id.clone(), reencrypted.clone());
-        }
+        ciphertexts.insert(r.source_path.clone(), reencrypted);
         eprintln!("kix: re-encrypted {}", r.source_path);
     }
     Ok(())
@@ -253,12 +232,12 @@ pub fn report_foreign(foreign: &[String]) {
 }
 
 fn write_stamp(path: &Path, stamp: &Stamp) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).with_context(|| format!("creating {:?}", parent))?;
-    }
-    fs::write(path, stamp.format()).with_context(|| format!("writing {:?}", path))?;
     if stamp.identity.is_empty() {
         bail!("refusing to write empty identity stamp");
     }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("creating {parent:?}"))?;
+    }
+    fs::write(path, stamp.format()).with_context(|| format!("writing {path:?}"))?;
     Ok(())
 }

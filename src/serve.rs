@@ -91,13 +91,16 @@ fn inherited_listeners(profile: &Profile) -> Result<Vec<(String, UnixListener)>>
 
     let fds_str = std::env::var("LISTEN_FDS")
         .context("LISTEN_FDS not set; kix serve must be launched via systemd socket activation")?;
-    let count: i32 = fds_str
+    let count: usize = fds_str
         .parse()
         .with_context(|| format!("invalid LISTEN_FDS {fds_str:?}"))?;
 
-    let mut listeners = Vec::with_capacity(count.max(0) as usize);
+    let mut listeners = Vec::with_capacity(count);
     for i in 0..count {
-        let raw_fd = 3 + i;
+        let raw_fd = i32::try_from(i)
+            .ok()
+            .and_then(|n| n.checked_add(3))
+            .ok_or_else(|| anyhow!("LISTEN_FDS count {count} exceeds fd limit"))?;
         // SAFETY: systemd guarantees fds 3..3+LISTEN_FDS are freshly inherited
         // open sockets owned exclusively by this process.
         let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
@@ -111,7 +114,7 @@ fn inherited_listeners(profile: &Profile) -> Result<Vec<(String, UnixListener)>>
         let id = path
             .file_name()
             .and_then(|s| s.to_str())
-            .ok_or_else(|| anyhow!("inherited socket {:?} has no valid UTF-8 secret ID", path))?
+            .ok_or_else(|| anyhow!("inherited socket {path:?} has no valid UTF-8 secret ID"))?
             .to_owned();
         if !profile.secrets.contains_key(&id) {
             bail!(
@@ -133,19 +136,20 @@ fn create_signal_fd() -> Result<OwnedFd> {
     // SAFETY: sigset_t is initialized by sigemptyset before use, and signalfd
     // returns a new owned file descriptor on success.
     unsafe {
-        let mut mask: libc::sigset_t = std::mem::zeroed();
-        if libc::sigemptyset(&mut mask) != 0 {
+        let mut mask = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+        if libc::sigemptyset(mask.as_mut_ptr()) != 0 {
             return Err(std::io::Error::last_os_error()).context("sigemptyset");
         }
-        if libc::sigaddset(&mut mask, libc::SIGTERM) != 0
-            || libc::sigaddset(&mut mask, libc::SIGINT) != 0
+        let mut mask = mask.assume_init();
+        if libc::sigaddset(&raw mut mask, libc::SIGTERM) != 0
+            || libc::sigaddset(&raw mut mask, libc::SIGINT) != 0
         {
             return Err(std::io::Error::last_os_error()).context("sigaddset");
         }
-        if libc::sigprocmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut()) != 0 {
+        if libc::sigprocmask(libc::SIG_BLOCK, &raw const mask, std::ptr::null_mut()) != 0 {
             return Err(std::io::Error::last_os_error()).context("sigprocmask");
         }
-        let raw_fd = libc::signalfd(-1, &mask, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC);
+        let raw_fd = libc::signalfd(-1, &raw const mask, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC);
         if raw_fd < 0 {
             return Err(std::io::Error::last_os_error()).context("signalfd");
         }
@@ -158,7 +162,7 @@ fn read_cache_names(dir: &Path) -> Result<Vec<String>> {
         return Ok(Vec::new());
     }
     let mut names = Vec::new();
-    for entry in fs::read_dir(dir).with_context(|| format!("reading cache dir {:?}", dir))? {
+    for entry in fs::read_dir(dir).with_context(|| format!("reading cache dir {dir:?}"))? {
         let entry = entry?;
         if let Ok(name) = entry.file_name().into_string() {
             names.push(name);
@@ -191,7 +195,7 @@ fn handle_connection(
     })?;
     let enc_path = Path::new(&profile.cache_in_store).join(entry);
     let encrypted =
-        fs::read(&enc_path).with_context(|| format!("reading cache entry {:?}", enc_path))?;
+        fs::read(&enc_path).with_context(|| format!("reading cache entry {enc_path:?}"))?;
 
     let plaintext = decrypt_with_host_keys(&encrypted, profile, secret_id)?;
     stream

@@ -136,7 +136,7 @@ Global flag: `--non-interactive` fails immediately instead of prompting for PINs
   - Bare names resolve to `<secretsDir>/<name>.age`.
   - Without `--stdin`, decrypts into `$XDG_RUNTIME_DIR` or `/dev/shm` and opens `$VISUAL` (falling back to `$EDITOR`, then `vim`).
   - With `--stdin`, reads plaintext directly into `Zeroizing<Vec<u8>>` and writes atomically (no editor or temp file).
-  - With `--seal`, invokes `nix run .#kix-seal` after saving.
+  - With `--seal`, lazily builds `.#kix-seal.manifest` and seals directly from memory after saving (no second hardware token touch or host evaluation on plain `kix-edit`).
 - **`kix-seal [--host <name>]... [--old-identity <path>]`**
   - Full seal refreshes source files if `extraRecipients` or `identity` changed, cleans stale cache entries, decrypts each distinct secret once, and seals per host in parallel.
   - `--host <name>` seals only the specified host(s) and skips global recipient refresh.

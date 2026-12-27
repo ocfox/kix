@@ -2,7 +2,6 @@
   config,
   pkgs,
   lib,
-  utils,
   ...
 }:
 let
@@ -521,13 +520,7 @@ in
         description = "kix per-secret AF_UNIX credential sockets";
         wantedBy = [ "sysinit.target" ];
         requiredBy = [ "sysinit-reactivation.target" ];
-        # Wait for the materialized tmpfs mount when enabled so systemd creates
-        # the shared parent dir (e.g. /run/kix) with traversable mode instead
-        # of socketConfig.DirectoryMode = "0700".
-        after = [
-          "local-fs.target"
-        ]
-        ++ lib.optional hasMaterialized "${utils.escapeSystemdPath cfg.filesDir}.mount";
+        after = [ "local-fs.target" ];
         before = [
           "sysinit.target"
           "sysinit-reactivation.target"

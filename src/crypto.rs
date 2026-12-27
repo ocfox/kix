@@ -210,9 +210,9 @@ fn parse_encrypted_identity_file(
     name: &str,
     callbacks: KixCallbacks,
 ) -> Result<Vec<LoadedIdentity>> {
-    let probe = Decryptor::new_buffered(ArmoredReader::new(data))
+    let decryptor = Decryptor::new_buffered(ArmoredReader::new(data))
         .map_err(|e| anyhow!("reading encrypted identity file {name:?}: {e}"))?;
-    if !probe.is_scrypt() {
+    if !decryptor.is_scrypt() {
         bail!("identity file {name:?} is age-encrypted, but not with a passphrase");
     }
 
@@ -220,8 +220,6 @@ fn parse_encrypted_identity_file(
         .ask_passphrase(&format!("Unlocking the identity file {name}."))
         .ok_or_else(|| anyhow!("passphrase prompt cancelled for {name:?}"))?;
     let scrypt_id = scrypt::Identity::new(passphrase);
-    let decryptor = Decryptor::new_buffered(ArmoredReader::new(data))
-        .map_err(|e| anyhow!("reading encrypted identity file {name:?}: {e}"))?;
     let mut stream = decryptor
         .decrypt(std::iter::once(&scrypt_id as &dyn Identity))
         .map_err(|_| anyhow!("incorrect passphrase for {name:?}"))?;
@@ -235,16 +233,15 @@ fn parse_encrypted_identity_file(
 /// Parses a host key file for `kix serve` (PQ `AGE-SECRET-KEY-PQ-1...` or plugin identity).
 pub fn parse_host_key_identities(path: &Path) -> Result<Vec<Box<dyn Identity + Send + Sync>>> {
     let data =
-        Zeroizing::new(fs::read(path).with_context(|| format!("reading host key {:?}", path))?);
+        Zeroizing::new(fs::read(path).with_context(|| format!("reading host key {path:?}"))?);
     if data.starts_with(b"-----BEGIN") {
         bail!(
-            "SSH host key {:?} is not supported in kix v2; use age-keygen -pq or age-plugin-tpm",
-            path
+            "SSH host key {path:?} is not supported in kix v2; use age-keygen -pq or age-plugin-tpm"
         );
     }
 
     let text = std::str::from_utf8(&data)
-        .with_context(|| format!("age host key {:?} is not valid UTF-8", path))?;
+        .with_context(|| format!("age host key {path:?} is not valid UTF-8"))?;
     let mut out: Vec<Box<dyn Identity + Send + Sync>> = Vec::new();
     for line in text.lines() {
         let line = line.trim_end_matches('\r');
@@ -259,11 +256,11 @@ pub fn parse_host_key_identities(path: &Path) -> Result<Vec<Box<dyn Identity + S
                     .map_err(|e| anyhow!("resolving host plugin {:?}: {e}", id.plugin()))?;
             out.push(Box::new(p));
         } else {
-            bail!("unsupported or unrecognized identity line in {:?}", path);
+            bail!("unsupported or unrecognized identity line in {path:?}");
         }
     }
     if out.is_empty() {
-        bail!("no identities found in {:?}", path);
+        bail!("no identities found in {path:?}");
     }
     Ok(out)
 }
@@ -349,16 +346,17 @@ pub fn cache_entry_name(id: &str, content: &[u8], host_recipient: &str) -> Strin
     format!("{id}-{}", hash_secret(content, host_recipient))
 }
 
+pub fn is_cache_entry_for_id(name: &str, id: &str) -> bool {
+    let Some(rest) = name.strip_prefix(id).and_then(|s| s.strip_prefix('-')) else {
+        return false;
+    };
+    rest.len() == HASH_HEX_LEN && rest.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 pub fn find_cache_entry(names: &[String], id: &str) -> Result<String> {
-    let prefix = format!("{id}-");
     let found: Vec<&String> = names
         .iter()
-        .filter(|name| {
-            let Some(rest) = name.strip_prefix(&prefix) else {
-                return false;
-            };
-            rest.len() == HASH_HEX_LEN && rest.bytes().all(|b| b.is_ascii_hexdigit())
-        })
+        .filter(|name| is_cache_entry_for_id(name, id))
         .collect();
 
     match found.as_slice() {
