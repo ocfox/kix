@@ -391,7 +391,7 @@ in
           options.kixCredentials = mkOption {
             type = types.attrsOf types.str;
             default = { };
-            example = literalExpression ''{ token = "cloudflared"; }'';
+            example = literalExpression ''{ password = "restic"; }'';
             description = ''
               Map from credential name (inside `$CREDENTIALS_DIRECTORY`) to kix
               secret ID. Automatically registers the secret, wires

@@ -42,17 +42,17 @@ Wire `kix` into your `flake-parts` flake and import `config.flake.kix.nixosModul
    ```
 3. Reference the secret in a service (`kixCredentials` registers it automatically):
    ```nix
-   systemd.services.cloudflared = {
-     kixCredentials.token = "cloudflared";
+   systemd.services.restic = {
+     kixCredentials.password = "restic";
      serviceConfig = {
        DynamicUser = true;
-       ExecStart = "${pkgs.cloudflared}/bin/cloudflared tunnel run --token-file %d/token";
+       ExecStart = "${pkgs.restic}/bin/restic --password-file %d/password backup /srv";
      };
    };
    ```
 4. Create, seal, commit, and deploy:
    ```sh
-   nix run .#kix-edit -- cloudflared --seal
+   nix run .#kix-edit -- restic --seal
    git add secrets/
    sudo nixos-rebuild switch --flake .#myhost
    ```
@@ -180,12 +180,12 @@ Maps credential names inside `$CREDENTIALS_DIRECTORY` to secret IDs, automatical
 Use only for upstream NixOS modules that cannot read `LoadCredential=` sockets (`EnvironmentFile=`, `passwordFile`, `privateKeyFile`). Materialized units run before `sysinit.target` and `sysinit-reactivation.target`, so consumers need no extra `requires`/`after` lines:
 
 ```nix
-kix.secrets.cf-dns = {
+kix.secrets.acme-dns = {
   materialize = true;
   mode = "0640";
 };
 
-security.acme.certs."example.com".environmentFile = config.kix.secrets.cf-dns.path;
+security.acme.certs."example.com".environmentFile = config.kix.secrets.acme-dns.path;
 ```
 
 > Pre-`local-fs.target` / `beforeUserborn` secrets (such as `users.users.<name>.hashedPasswordFile`) are intentionally not supported; manage user password hashes outside `kix` (e.g. `initialHashedPassword`).

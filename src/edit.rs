@@ -16,7 +16,7 @@ use crate::crypto::{
 
 const TMPFS_MAGIC: i64 = 0x0102_1994;
 
-/// Resolves a bare secret name (e.g. `cloudflared`) to `<secrets_dir>/<name>.age`,
+/// Resolves a bare secret name (e.g. `restic`) to `<secrets_dir>/<name>.age`,
 /// leaving explicit paths or existing files untouched.
 pub fn resolve_secret_path(target: &str, secrets_dir: Option<&Path>) -> PathBuf {
     let p = Path::new(target);
