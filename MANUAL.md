@@ -42,17 +42,17 @@ Wire `kix` into your `flake-parts` flake and import `config.flake.kix.nixosModul
    ```
 3. Reference the secret in a service (`kixCredentials` registers it automatically):
    ```nix
-   systemd.services.concord = {
-     kixCredentials."config.yaml" = "concord";
+   systemd.services.cloudflared = {
+     kixCredentials.token = "cloudflared";
      serviceConfig = {
        DynamicUser = true;
-       ExecStart = "${pkgs.concord}/bin/concord run -c %d/config.yaml";
+       ExecStart = "${pkgs.cloudflared}/bin/cloudflared tunnel run --token-file %d/token";
      };
    };
    ```
 4. Create, seal, commit, and deploy:
    ```sh
-   nix run .#kix-edit -- concord --seal
+   nix run .#kix-edit -- cloudflared --seal
    git add secrets/
    sudo nixos-rebuild switch --flake .#myhost
    ```

@@ -7,14 +7,14 @@ Secrets live in your repository as `.age` files encrypted to **you**. `seal` re-
 No SSH, classic X25519, or `age1tag1` keys. No global `kix-activate` barrier, no unbounded `ramfs`, and no pre-`local-fs.target` / `hashedPasswordFile` secrets.
 
 ```nix
-systemd.services.concord = {
-  kixCredentials."config.yaml" = "concord";
-  serviceConfig.ExecStart = "${pkgs.concord}/bin/concord -c %d/config.yaml";
+systemd.services.cloudflared = {
+  kixCredentials.token = "cloudflared";
+  serviceConfig.ExecStart = "${pkgs.cloudflared}/bin/cloudflared tunnel run --token-file %d/token";
 };
 ```
 
 ```sh
-nix run .#kix-edit -- concord --seal   # create/edit and seal in memory
+nix run .#kix-edit -- cloudflared --seal   # create/edit and seal in memory
 nix run .#kix-seal                    # seal all hosts / refresh recipients
 ```
 
