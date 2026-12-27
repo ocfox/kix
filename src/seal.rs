@@ -38,7 +38,7 @@ pub fn run_seal(
             .filter(|p| hosts.iter().any(|h| h == &p.host_name))
             .collect();
         if filtered.is_empty() {
-            bail!("no matching host(s) found for {:?}", hosts);
+            bail!("no matching host(s) found for {hosts:?}");
         }
         filtered
     };
@@ -98,7 +98,7 @@ pub fn run_seal(
         let entries = match fs::read_dir(&host_dir) {
             Ok(e) => e,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e).with_context(|| format!("reading cache dir {:?}", host_dir)),
+            Err(e) => return Err(e).with_context(|| format!("reading cache dir {host_dir:?}")),
         };
         for entry in entries {
             let entry = entry?;
@@ -109,10 +109,7 @@ pub fn run_seal(
             if !current.contains(&path)
                 && let Err(e) = fs::remove_file(&path)
             {
-                eprintln!(
-                    "kix: warning: removing outdated cache entry {:?}: {e}",
-                    path
-                );
+                eprintln!("kix: warning: removing outdated cache entry {path:?}: {e}");
             }
         }
     }
@@ -167,34 +164,23 @@ pub fn run_seal(
                 };
                 let recips = [recip];
                 for (id, (src, dst)) in secs {
-                    let encrypted = match encrypt_age(&plaintexts[src], &recips) {
-                        Ok(ct) => ct,
-                        Err(e) => {
-                            errors
-                                .lock()
-                                .unwrap()
-                                .push(anyhow!("encrypting {id:?} for host {host_id:?}: {e}"));
-                            continue;
+                    let res = (|| -> Result<()> {
+                        let encrypted = encrypt_age(&plaintexts[src], &recips)
+                            .with_context(|| format!("encrypting {id:?} for host {host_id:?}"))?;
+                        if let Some(parent) = dst.parent() {
+                            fs::create_dir_all(parent)
+                                .with_context(|| format!("creating cache dir for {id:?}"))?;
                         }
-                    };
-                    if let Some(parent) = dst.parent()
-                        && let Err(e) = fs::create_dir_all(parent)
-                    {
-                        errors
-                            .lock()
-                            .unwrap()
-                            .push(anyhow!("creating cache dir for {id:?}: {e}"));
-                        continue;
+                        crate::edit::write_file_atomic(dst, &encrypted, 0o644)
+                            .with_context(|| format!("writing {dst:?}"))
+                    })();
+                    match res {
+                        Ok(()) => {
+                            sealed_paths.lock().unwrap().push(dst.clone());
+                            eprintln!("kix: sealed {id} -> {host_id}");
+                        }
+                        Err(e) => errors.lock().unwrap().push(e),
                     }
-                    if let Err(e) = crate::edit::write_file_atomic(dst, &encrypted, 0o644) {
-                        errors
-                            .lock()
-                            .unwrap()
-                            .push(anyhow!("writing {:?}: {e}", dst));
-                        continue;
-                    }
-                    sealed_paths.lock().unwrap().push(dst.clone());
-                    eprintln!("kix: sealed {id} -> {host_id}");
                 }
             });
         }
@@ -202,7 +188,7 @@ pub fn run_seal(
 
     let errs = errors.into_inner().unwrap();
     if !errs.is_empty() {
-        let msgs: Vec<String> = errs.iter().map(|e| e.to_string()).collect();
+        let msgs: Vec<String> = errs.iter().map(ToString::to_string).collect();
         bail!("{}", msgs.join("\n"));
     }
 
@@ -294,9 +280,8 @@ pub fn seal_in_memory(
 }
 
 fn remove_stale_cache_entries(host_dir: &Path, id: &str, keep: &Path) {
-    let entries = match fs::read_dir(host_dir) {
-        Ok(e) => e,
-        Err(_) => return,
+    let Ok(entries) = fs::read_dir(host_dir) else {
+        return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
@@ -309,10 +294,7 @@ fn remove_stale_cache_entries(host_dir: &Path, id: &str, keep: &Path) {
         if is_cache_entry_for_id(name, id)
             && let Err(e) = fs::remove_file(&path)
         {
-            eprintln!(
-                "kix: warning: removing outdated cache entry {:?}: {e}",
-                path
-            );
+            eprintln!("kix: warning: removing outdated cache entry {path:?}: {e}");
         }
     }
 }

@@ -40,7 +40,7 @@ impl Stamp {
                 continue;
             };
             match name {
-                "identity" => s.identity = value.to_owned(),
+                "identity" => value.clone_into(&mut s.identity),
                 "recipient" => s.extra.push(value.to_owned()),
                 _ => {}
             }
@@ -70,7 +70,7 @@ pub fn refresh_recipients(
             write_stamp(&stamp_path, &want)?;
             return Ok(Vec::new());
         }
-        Err(e) => return Err(e).with_context(|| format!("reading {:?}", stamp_path)),
+        Err(e) => return Err(e).with_context(|| format!("reading {stamp_path:?}")),
     };
 
     let have = Stamp::parse(&data);
@@ -188,25 +188,14 @@ fn decrypt_rewrites(
         let ct = ciphertexts
             .get(&r.source_path)
             .ok_or_else(|| anyhow::anyhow!("missing ciphertext for {:?}", r.source_path))?;
-        let plain = match decrypt_age(ct, &primary) {
-            Ok(p) => p,
-            Err(primary_err) => {
-                if let Some(fb) = &fallback {
-                    match decrypt_age(ct, fb) {
-                        Ok(p) => p,
-                        Err(_) => {
-                            return Err(primary_err).with_context(|| {
-                                format!("decrypting {:?} for re-encryption", r.source_path)
-                            });
-                        }
-                    }
-                } else {
-                    return Err(primary_err).with_context(|| {
-                        format!("decrypting {:?} for re-encryption", r.source_path)
-                    });
-                }
-            }
-        };
+        let plain = decrypt_age(ct, &primary)
+            .or_else(|primary_err| {
+                fallback
+                    .as_deref()
+                    .and_then(|fb| decrypt_age(ct, fb).ok())
+                    .ok_or(primary_err)
+            })
+            .with_context(|| format!("decrypting {:?} for re-encryption", r.source_path))?;
         plaintexts.insert(r.source_path.clone(), plain);
     }
     Ok(plaintexts)
@@ -247,8 +236,8 @@ fn write_stamp(path: &Path, stamp: &Stamp) -> Result<()> {
         bail!("refusing to write empty identity stamp");
     }
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).with_context(|| format!("creating {:?}", parent))?;
+        fs::create_dir_all(parent).with_context(|| format!("creating {parent:?}"))?;
     }
-    fs::write(path, stamp.format()).with_context(|| format!("writing {:?}", path))?;
+    fs::write(path, stamp.format()).with_context(|| format!("writing {path:?}"))?;
     Ok(())
 }
