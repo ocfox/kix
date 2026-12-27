@@ -44,7 +44,7 @@ flake.kix.identity = inputs.self + "/secrets/age-yubikey-identity-abcd1234.txt";
 
 | | Software PQ (e.g. VPS) | TPM2 (e.g. workstation) |
 | :--- | :--- | :--- |
-| Generate | `age-keygen -pq -o /var/lib/kix/host.key`<br>`age-keygen -y /var/lib/kix/host.key > secrets/hosts/<host>.pub` | `age-plugin-tpm --generate -o /var/lib/kix/host.key`<br>`age-plugin-tpm --convert /var/lib/kix/host.key > secrets/hosts/<host>.pub` |
+| Generate | `age-keygen -pq -o /var/lib/kix/host.key`<br>`age-keygen -y /var/lib/kix/host.key > secrets/hosts/<host>.pub` | `age-plugin-tpm --generate -o /var/lib/kix/host.key`<br>`age-plugin-tpm --tpm-recipient --convert /var/lib/kix/host.key > secrets/hosts/<host>.pub` |
 | On disk | Plaintext `AGE-SECRET-KEY-PQ-1...` (`0600 root:root`) | TPM2-wrapped blob + plugin stub (unusable off that board) |
 | NixOS | Default `kix.hostKeys` already points at `/var/lib/kix/host.key` | Enable `security.tpm2.enable = true` and set `kix.plugins = [ pkgs.age-plugin-tpm ]` |
 | Rotation / loss | Migrate `host.key`, or regenerate and run `kix-seal --host <host>` | Regenerate on new board and run `kix-seal --host <host>` (sources remain safe) |
@@ -55,7 +55,7 @@ flake.kix.identity = inputs.self + "/secrets/age-yubikey-identity-abcd1234.txt";
 
 `age` requires every recipient in a single ciphertext to share the same label set (e.g. `postquantum` for `age1pq1...`, vs empty/classic labels for `age-plugin-yubikey`'s `piv-p256`).
 
-- **`extraRecipients`** must match `flake.kix.identity`'s label set (for example, a second YubiKey alongside a YubiKey admin identity).
+- **`extraRecipients`** must match `flake.kix.identity`'s label set (for example, a second YubiKey alongside a YubiKey admin identity). For `age-plugin-yubikey`, use the `age1yubikey1...` plugin recipient printed under `Legacy recipient` (classic native `age1tag1...` recipients are disabled in `kix` v2).
 - **Host caches** are encrypted separately per host, so admin (`age-plugin-yubikey`), VPS hosts (`age1pq1...`), and TPM2 hosts (`age1tpm1...`) mix freely in the same repository.
 
 ## Options Reference

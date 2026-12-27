@@ -220,7 +220,8 @@ pub fn git_intent_to_add_many(paths: &[PathBuf]) {
         Ok(out) if out.status.success() => {}
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            if !stderr.to_ascii_lowercase().contains("not a git repository") {
+            let lower = stderr.to_ascii_lowercase();
+            if !lower.contains("not a git repository") && !lower.contains("is outside repository") {
                 eprintln!(
                     "kix: warning: git add -N failed ({}): {}",
                     out.status,

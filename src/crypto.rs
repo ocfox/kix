@@ -276,6 +276,13 @@ pub fn parse_recipient(s: &str, callbacks: KixCallbacks) -> Result<Box<dyn Recip
             .map_err(|e| anyhow!("parsing tagpq recipient: {e}"))?;
         return Ok(Box::new(r));
     }
+    if s.starts_with("age1tag1") {
+        bail!(
+            "classic (non-PQ) age1tag1 recipient is disabled in kix v2: {s:?}\n\
+             use an age1pq1/age1tagpq1 recipient, or for age-plugin-yubikey use the \
+             plugin recipient (age1yubikey1...) printed under \"Legacy recipient\""
+        );
+    }
     if s.starts_with("age1") && s.matches('1').count() > 1 {
         let pr = plugin::Recipient::from_str(s)
             .map_err(|e| anyhow!("parsing plugin recipient {s:?}: {e}"))?;
@@ -432,6 +439,17 @@ mod tests {
                 KixCallbacks::new(true)
             )
             .is_err()
+        );
+        let err = parse_recipient(
+            "age1tag1qft4tssgvt0ne7tvu3wjmwxn8w2uwggw5drwz8z3y62hcxhzgfyesxc3r77",
+            KixCallbacks::new(true),
+        )
+        .err()
+        .expect("expected age1tag1 to be rejected")
+        .to_string();
+        assert!(
+            err.contains("age1yubikey1"),
+            "unexpected error for age1tag1: {err}"
         );
     }
 
