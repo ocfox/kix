@@ -230,7 +230,7 @@ fn parse_encrypted_identity_file(
     parse_identities_bytes(&plain, name, callbacks, false)
 }
 
-/// Parses a host key file for `kix serve` (PQ `AGE-SECRET-KEY-PQ-1...` or plugin identity).
+/// Parses a host key file for `kix sync` (PQ `AGE-SECRET-KEY-PQ-1...` or plugin identity).
 pub fn parse_host_key_identities(path: &Path) -> Result<Vec<Box<dyn Identity + Send + Sync>>> {
     let data =
         Zeroizing::new(fs::read(path).with_context(|| format!("reading host key {path:?}"))?);

@@ -110,7 +110,7 @@ let
     };
 
   # Duplicate filenames only collide on disk when materialized under filesDir.
-  # Credential sockets are keyed by attribute ID, so they are unique by construction.
+  # Credstore entries are keyed by attribute ID, so they are unique by construction.
   duplicateFileNames =
     let
       claims = lib.groupBy (id: materializedSecrets.${id}.name) (lib.attrNames materializedSecrets);
