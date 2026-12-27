@@ -8,12 +8,12 @@ use zeroize::Zeroizing;
 
 use crate::config::{Manifest, Profile};
 use crate::crypto::{
-    KixCallbacks, cache_entry_name, decrypt_age, encrypt_age, parse_recipient,
-    parse_single_identity_file,
+    KixCallbacks, cache_entry_name, decrypt_age, encrypt_age, is_cache_entry_for_id,
+    parse_recipient, parse_single_identity_file,
 };
 use crate::recipients::{refresh_recipients, report_foreign};
 
-type HostPlan = BTreeMap<String, PathBuf>;
+type HostPlan = BTreeMap<String, (String, PathBuf)>;
 
 pub fn run_seal(
     manifest_path: &str,
@@ -47,9 +47,12 @@ pub fn run_seal(
     for p in &profiles {
         for (id, s) in &p.secrets {
             let src = s.seal_source();
+            if ciphertexts.contains_key(src) {
+                continue;
+            }
             match fs::read(src) {
                 Ok(data) => {
-                    ciphertexts.insert(id.clone(), data);
+                    ciphertexts.insert(src.to_owned(), data);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     bail!(
@@ -80,12 +83,13 @@ pub fn run_seal(
     let mut current: BTreeSet<PathBuf> = BTreeSet::new();
     for p in &profiles {
         let host_plan = plan.entry(p.host_name.clone()).or_default();
-        for id in p.secrets.keys() {
+        for (id, s) in &p.secrets {
+            let src = s.seal_source().to_owned();
             let dest = Path::new(&manifest.cache)
                 .join(&p.host_name)
-                .join(cache_entry_name(id, &ciphertexts[id], &p.host_pubkey));
+                .join(cache_entry_name(id, &ciphertexts[&src], &p.host_pubkey));
             current.insert(dest.clone());
-            host_plan.insert(id.clone(), dest);
+            host_plan.insert(id.clone(), (src, dest));
         }
     }
 
@@ -115,12 +119,12 @@ pub fn run_seal(
 
     let mut missing: BTreeMap<String, HostPlan> = BTreeMap::new();
     for (host_id, host_plan) in &plan {
-        for (id, path) in host_plan {
+        for (id, (src, path)) in host_plan {
             if !path.exists() {
                 missing
                     .entry(host_id.clone())
                     .or_default()
-                    .insert(id.clone(), path.clone());
+                    .insert(id.clone(), (src.clone(), path.clone()));
             }
         }
     }
@@ -162,8 +166,8 @@ pub fn run_seal(
                     }
                 };
                 let recips = [recip];
-                for (id, dst) in secs {
-                    let encrypted = match encrypt_age(&plaintexts[id], &recips) {
+                for (id, (src, dst)) in secs {
+                    let encrypted = match encrypt_age(&plaintexts[src], &recips) {
                         Ok(ct) => ct,
                         Err(e) => {
                             errors
@@ -203,7 +207,12 @@ pub fn run_seal(
     }
 
     let mut to_add = sealed_paths.into_inner().unwrap();
-    to_add.push(Path::new(&manifest.cache).join(crate::recipients::STAMP_NAME));
+    if hosts.is_empty() {
+        let stamp_path = Path::new(&manifest.cache).join(crate::recipients::STAMP_NAME);
+        if stamp_path.exists() {
+            to_add.push(stamp_path);
+        }
+    }
     git_intent_to_add_many(&to_add);
     eprintln!("kix: seal complete");
     report_foreign(&foreign);
@@ -213,15 +222,29 @@ pub fn run_seal(
 /// Best-effort batched `git add -N` so newly sealed cache entries are
 /// immediately visible to Nix flake evaluation without racing on `.git/index.lock`.
 pub fn git_intent_to_add_many(paths: &[PathBuf]) {
-    if paths.is_empty() {
+    let existing: Vec<&PathBuf> = paths.iter().filter(|p| p.exists()).collect();
+    if existing.is_empty() {
         return;
     }
-    let _ = std::process::Command::new("git")
+    match std::process::Command::new("git")
         .args(["add", "-N", "--"])
-        .args(paths)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+        .args(&existing)
+        .output()
+    {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if !stderr.to_ascii_lowercase().contains("not a git repository") {
+                eprintln!(
+                    "kix: warning: git add -N failed ({}): {}",
+                    out.status,
+                    stderr.trim()
+                );
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => eprintln!("kix: warning: failed to run git add -N: {e}"),
+    }
 }
 
 /// Seals a single already-decrypted secret directly from memory to every host
@@ -251,16 +274,14 @@ pub fn seal_in_memory(
             }
             let recip = parse_recipient(&p.host_pubkey, callbacks.clone())
                 .with_context(|| format!("parsing host {:?} recipient", p.host_name))?;
-            let dst = Path::new(&manifest.cache)
-                .join(&p.host_name)
-                .join(cache_entry_name(id, ciphertext, &p.host_pubkey));
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent)
-                    .with_context(|| format!("creating cache dir for {id:?}"))?;
-            }
+            let host_dir = Path::new(&manifest.cache).join(&p.host_name);
+            let dst = host_dir.join(cache_entry_name(id, ciphertext, &p.host_pubkey));
+            fs::create_dir_all(&host_dir)
+                .with_context(|| format!("creating cache dir for {id:?}"))?;
             let host_ct = encrypt_age(plaintext, &[recip])
                 .with_context(|| format!("encrypting {id:?} for host {:?}", p.host_name))?;
             crate::edit::write_file_atomic(&dst, &host_ct, 0o644)?;
+            remove_stale_cache_entries(&host_dir, id, &dst);
             to_add.push(dst);
             eprintln!("kix: sealed {id} -> {}", p.host_name);
         }
@@ -272,6 +293,30 @@ pub fn seal_in_memory(
     Ok(())
 }
 
+fn remove_stale_cache_entries(host_dir: &Path, id: &str, keep: &Path) {
+    let entries = match fs::read_dir(host_dir) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == keep || path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if is_cache_entry_for_id(name, id)
+            && let Err(e) = fs::remove_file(&path)
+        {
+            eprintln!(
+                "kix: warning: removing outdated cache entry {:?}: {e}",
+                path
+            );
+        }
+    }
+}
+
 fn decrypt_once(
     ciphertexts: &BTreeMap<String, Vec<u8>>,
     missing: &BTreeMap<String, HostPlan>,
@@ -280,14 +325,37 @@ fn decrypt_once(
     let ids = vec![identity];
     let mut plaintexts = BTreeMap::new();
     for secs in missing.values() {
-        for secret_id in secs.keys() {
-            if plaintexts.contains_key(secret_id) {
+        for (secret_id, (src, _)) in secs {
+            if plaintexts.contains_key(src) {
                 continue;
             }
-            let plain = decrypt_age(&ciphertexts[secret_id], &ids)
-                .with_context(|| format!("decrypting {secret_id:?}"))?;
-            plaintexts.insert(secret_id.clone(), plain);
+            let plain = decrypt_age(&ciphertexts[src], &ids)
+                .with_context(|| format!("decrypting {secret_id:?} ({src})"))?;
+            plaintexts.insert(src.clone(), plain);
         }
     }
     Ok(plaintexts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remove_stale_cache_entries_only_deletes_matching_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join(format!("db-{}", "a".repeat(64)));
+        let keep = dir.path().join(format!("db-{}", "b".repeat(64)));
+        let sibling = dir.path().join(format!("db-backup-{}", "c".repeat(64)));
+
+        fs::write(&old, b"old").unwrap();
+        fs::write(&keep, b"new").unwrap();
+        fs::write(&sibling, b"sibling").unwrap();
+
+        remove_stale_cache_entries(dir.path(), "db", &keep);
+
+        assert!(!old.exists());
+        assert!(keep.exists());
+        assert!(sibling.exists());
+    }
 }
