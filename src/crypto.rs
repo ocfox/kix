@@ -210,9 +210,9 @@ fn parse_encrypted_identity_file(
     name: &str,
     callbacks: KixCallbacks,
 ) -> Result<Vec<LoadedIdentity>> {
-    let probe = Decryptor::new_buffered(ArmoredReader::new(data))
+    let decryptor = Decryptor::new_buffered(ArmoredReader::new(data))
         .map_err(|e| anyhow!("reading encrypted identity file {name:?}: {e}"))?;
-    if !probe.is_scrypt() {
+    if !decryptor.is_scrypt() {
         bail!("identity file {name:?} is age-encrypted, but not with a passphrase");
     }
 
@@ -220,8 +220,6 @@ fn parse_encrypted_identity_file(
         .ask_passphrase(&format!("Unlocking the identity file {name}."))
         .ok_or_else(|| anyhow!("passphrase prompt cancelled for {name:?}"))?;
     let scrypt_id = scrypt::Identity::new(passphrase);
-    let decryptor = Decryptor::new_buffered(ArmoredReader::new(data))
-        .map_err(|e| anyhow!("reading encrypted identity file {name:?}: {e}"))?;
     let mut stream = decryptor
         .decrypt(std::iter::once(&scrypt_id as &dyn Identity))
         .map_err(|_| anyhow!("incorrect passphrase for {name:?}"))?;
@@ -349,16 +347,17 @@ pub fn cache_entry_name(id: &str, content: &[u8], host_recipient: &str) -> Strin
     format!("{id}-{}", hash_secret(content, host_recipient))
 }
 
+pub fn is_cache_entry_for_id(name: &str, id: &str) -> bool {
+    let Some(rest) = name.strip_prefix(id).and_then(|s| s.strip_prefix('-')) else {
+        return false;
+    };
+    rest.len() == HASH_HEX_LEN && rest.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 pub fn find_cache_entry(names: &[String], id: &str) -> Result<String> {
-    let prefix = format!("{id}-");
     let found: Vec<&String> = names
         .iter()
-        .filter(|name| {
-            let Some(rest) = name.strip_prefix(&prefix) else {
-                return false;
-            };
-            rest.len() == HASH_HEX_LEN && rest.bytes().all(|b| b.is_ascii_hexdigit())
-        })
+        .filter(|name| is_cache_entry_for_id(name, id))
         .collect();
 
     match found.as_slice() {
