@@ -90,7 +90,6 @@ Secret IDs must match `[A-Za-z0-9._-]+` and keep `${kix.socketDir}/${id}` under 
 | :--- | :--- | :--- |
 | `file` | `<secretsDir>/<id>.age` | Source `.age` file (files outside the flake are read but never rewritten). |
 | `materialize` | `false` | Opt into materializing onto `filesDir` before `sysinit.target` (no consumer wiring needed). |
-| `beforeUserborn` | `false` | Order a `root:root` materialized secret before `userborn.service` / `systemd-sysusers.service` (e.g. `hashedPasswordFile`). |
 | `name` | `<id>` | Filename under `filesDir` when `materialize = true`. |
 | `owner` | `"root"` | Owner user when `materialize = true`. |
 | `group` | owner's primary group or `"root"` | Owner group when `materialize = true`. |
@@ -115,7 +114,7 @@ systemd.services.concord = {
 
 ### Materialized file bridge (`materialize = true`)
 
-Use only for upstream NixOS modules that cannot read `LoadCredential=` sockets (`EnvironmentFile=`, `passwordFile`, `privateKeyFile`). Materialized units run before `sysinit.target` and `sysinit-reactivation.target`, so consumers need no extra `requires`/`after` lines. For `users.users.<name>.hashedPasswordFile` (consumed before `sysinit.target`), also set `beforeUserborn = true;` (requires `owner = "root"` / `group = "root"`):
+Use only for upstream NixOS modules that cannot read `LoadCredential=` sockets (`EnvironmentFile=`, `passwordFile`, `privateKeyFile`). Materialized units run before `sysinit.target` and `sysinit-reactivation.target`, so consumers need no extra `requires`/`after` lines:
 
 ```nix
 kix.secrets.cf-dns = {
@@ -125,6 +124,9 @@ kix.secrets.cf-dns = {
 
 security.acme.certs."example.com".environmentFile = config.kix.secrets.cf-dns.path;
 ```
+
+> **Intentional non-goal: `beforeUserborn` / pre-`local-fs.target` secrets.**
+> `kix` does not support ordering secrets before `userborn.service` or `systemd-sysusers.service` (such as `users.users.<name>.hashedPasswordFile`). Because `userborn.service` runs ahead of `local-fs.target`, supporting it would pull `kix.socket` and `kix.service` before `local-fs.target` and force disabling `PrivateTmp`. Manage user password hashes outside `kix` (for example with `initialHashedPassword` or an external file).
 
 ## CLI Reference
 

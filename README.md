@@ -4,7 +4,7 @@
 
 Secrets live in your repository as `.age` files encrypted to **you**. `seal` re-encrypts each one to every **host's** key into a committed cache. At runtime `kix.socket` holds `0600` per-secret sockets under `/run/kix/sock/<id>`, and `kix.service` wakes lazily to stream plaintext straight into PID 1's `$CREDENTIALS_DIRECTORY`, exiting after 30s idle.
 
-No SSH or classic X25519 keys. No global `kix-activate` barrier, no `beforeUserborn` tree, no unbounded `ramfs`.
+No SSH or classic X25519 keys. No global `kix-activate` barrier, no `beforeUserborn` tree, no unbounded `ramfs`. Pre-`local-fs.target` / `beforeUserborn` secrets (e.g. `users.users.<name>.hashedPasswordFile`) are intentionally not supported; `kix.socket` and `kix.service` always run after `local-fs.target` with `PrivateTmp = true`.
 
 ## Requires
 
