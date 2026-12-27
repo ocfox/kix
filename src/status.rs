@@ -39,7 +39,7 @@ pub fn run_status(manifest_path: &str, hosts: &[String], as_json: bool) -> Resul
     };
 
     if !hosts.is_empty() && profiles.is_empty() {
-        bail!("no matching host(s) found for {:?}", hosts);
+        bail!("no matching host(s) found for {hosts:?}");
     }
 
     let stamp_present = Path::new(&manifest.cache)

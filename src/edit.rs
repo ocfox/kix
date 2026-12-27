@@ -52,8 +52,7 @@ pub fn run_edit(opts: EditOptions<'_>) -> Result<()> {
 
     let target = resolve_secret_path(opts.file, opts.secrets_dir);
     if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("creating directory for {:?}", target))?;
+        fs::create_dir_all(parent).with_context(|| format!("creating directory for {target:?}"))?;
     }
 
     // Explicit --stdin bypasses the editor and temp file completely.
@@ -94,9 +93,9 @@ pub fn run_edit(opts: EditOptions<'_>) -> Result<()> {
     let tmp_path = tmp.path().to_path_buf();
 
     let (existing, pre_hash) = if target.exists() {
-        let ct = fs::read(&target).with_context(|| format!("reading {:?}", target))?;
+        let ct = fs::read(&target).with_context(|| format!("reading {target:?}"))?;
         let id = master.to_age_identity(callbacks)?;
-        let plain = decrypt_age(&ct, &[id]).with_context(|| format!("decrypting {:?}", target))?;
+        let plain = decrypt_age(&ct, &[id]).with_context(|| format!("decrypting {target:?}"))?;
         let hash = sha256_hex(&plain);
         tmp.write_all(&plain).context("writing temp plaintext")?;
         tmp.flush().context("flushing temp plaintext")?;
@@ -188,18 +187,18 @@ pub fn write_file_atomic(path: &Path, data: &[u8], mode: u32) -> Result<()> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let mut tmp = NamedTempFile::new_in(dir)
-        .with_context(|| format!("creating temp file next to {:?}", path))?;
+        .with_context(|| format!("creating temp file next to {path:?}"))?;
     tmp.write_all(data)
-        .with_context(|| format!("writing temp file for {:?}", path))?;
+        .with_context(|| format!("writing temp file for {path:?}"))?;
     tmp.as_file()
         .set_permissions(Permissions::from_mode(mode))
-        .with_context(|| format!("chmod temp file for {:?}", path))?;
+        .with_context(|| format!("chmod temp file for {path:?}"))?;
     tmp.as_file()
         .sync_all()
-        .with_context(|| format!("syncing temp file for {:?}", path))?;
+        .with_context(|| format!("syncing temp file for {path:?}"))?;
     tmp.persist(path)
         .map_err(|e| e.error)
-        .with_context(|| format!("replacing {:?}", path))?;
+        .with_context(|| format!("replacing {path:?}"))?;
     Ok(())
 }
 

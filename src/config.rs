@@ -20,8 +20,8 @@ impl Manifest {
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let data =
-            fs::read_to_string(path).with_context(|| format!("reading manifest {:?}", path))?;
-        serde_json::from_str(&data).with_context(|| format!("parsing manifest {:?}", path))
+            fs::read_to_string(path).with_context(|| format!("reading manifest {path:?}"))?;
+        serde_json::from_str(&data).with_context(|| format!("parsing manifest {path:?}"))
     }
 }
 
@@ -68,9 +68,8 @@ impl Secret {
 impl Profile {
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let data =
-            fs::read_to_string(path).with_context(|| format!("reading profile {:?}", path))?;
-        serde_json::from_str(&data).with_context(|| format!("parsing profile {:?}", path))
+        let data = fs::read_to_string(path).with_context(|| format!("reading profile {path:?}"))?;
+        serde_json::from_str(&data).with_context(|| format!("parsing profile {path:?}"))
     }
 
     pub fn load_all(paths: &[String]) -> Result<Vec<Self>> {

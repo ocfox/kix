@@ -233,16 +233,15 @@ fn parse_encrypted_identity_file(
 /// Parses a host key file for `kix serve` (PQ `AGE-SECRET-KEY-PQ-1...` or plugin identity).
 pub fn parse_host_key_identities(path: &Path) -> Result<Vec<Box<dyn Identity + Send + Sync>>> {
     let data =
-        Zeroizing::new(fs::read(path).with_context(|| format!("reading host key {:?}", path))?);
+        Zeroizing::new(fs::read(path).with_context(|| format!("reading host key {path:?}"))?);
     if data.starts_with(b"-----BEGIN") {
         bail!(
-            "SSH host key {:?} is not supported in kix v2; use age-keygen -pq or age-plugin-tpm",
-            path
+            "SSH host key {path:?} is not supported in kix v2; use age-keygen -pq or age-plugin-tpm"
         );
     }
 
     let text = std::str::from_utf8(&data)
-        .with_context(|| format!("age host key {:?} is not valid UTF-8", path))?;
+        .with_context(|| format!("age host key {path:?} is not valid UTF-8"))?;
     let mut out: Vec<Box<dyn Identity + Send + Sync>> = Vec::new();
     for line in text.lines() {
         let line = line.trim_end_matches('\r');
@@ -257,11 +256,11 @@ pub fn parse_host_key_identities(path: &Path) -> Result<Vec<Box<dyn Identity + S
                     .map_err(|e| anyhow!("resolving host plugin {:?}: {e}", id.plugin()))?;
             out.push(Box::new(p));
         } else {
-            bail!("unsupported or unrecognized identity line in {:?}", path);
+            bail!("unsupported or unrecognized identity line in {path:?}");
         }
     }
     if out.is_empty() {
-        bail!("no identities found in {:?}", path);
+        bail!("no identities found in {path:?}");
     }
     Ok(out)
 }
