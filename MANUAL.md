@@ -1,6 +1,6 @@
 # kix Manual
 
-Reference documentation for `kix` (Rust, systemd socket-activated credentials). Native non-PQ formats (SSH, X25519, `age1tag1`) are disabled; external `age-plugin-*` keys inherit the plugin's own cryptography.
+Reference documentation for `kix` (NixOS secrets via `age` and systemd socket-activated credentials). Native non-PQ formats (SSH, X25519, `age1tag1`) are disabled; external `age-plugin-*` keys inherit the plugin's own cryptography.
 
 ## Quickstart (existing NixOS flake)
 
@@ -67,10 +67,10 @@ Wire `kix` into your `flake-parts` flake and import `config.flake.kix.nixosModul
 ## Architecture
 
 1. **Source secrets** (`flake.kix.secretsDir`, committed): `.age` files encrypted to your admin identity plus `flake.kix.extraRecipients`.
-2. **Sealed cache** (`flake.kix.cache/<host>/<id>-<sha256>`, committed): `kix-seal` decrypts each distinct source secret once (serially, so hardware tokens prompt minimally) and re-encrypts it per host in parallel.
+2. **Sealed cache** (`flake.kix.cache/<host>/<id>-<sha256>`, committed): `kix-seal` decrypts each distinct source secret once and re-encrypts it for each host in parallel.
 3. **Runtime delivery**:
    - `kix.socket` is owned by PID 1 and creates `0700 root:root` `/run/kix/sock/` with `0600 root:root` per-secret sockets `/run/kix/sock/<id>`.
-   - `kix.service` (`kix serve`) activates lazily on first connect, verifies `SO_PEERCRED` (`uid == 0`), decrypts into `Zeroizing<Vec<u8>>`, streams plaintext to PID 1's `$CREDENTIALS_DIRECTORY`, and exits after 30s idle.
+   - `kix.service` (`kix serve`) activates lazily on first connect, checks `SO_PEERCRED` (`uid == 0`), decrypts in memory, writes plaintext to PID 1's `$CREDENTIALS_DIRECTORY`, and exits after 30s idle.
    - `kix.socket` restarts when `cacheInStore` / `profileFile` changes so a warm `kix.service` never serves stale entries.
 4. **Build gate**: `system.checks` runs `kix check` against `adminProfile` so unsealed secrets fail the build without leaking source `.age` paths into the host closure.
 
@@ -122,7 +122,7 @@ Default `kix.hostKeys` already points at `/var/lib/kix/host.key` (`0600 root:roo
 > age-plugin-tpm --generate -o /var/lib/kix/host.key
 > age-plugin-tpm --tpm-recipient --convert /var/lib/kix/host.key > secrets/hosts/<host>.pub
 > ```
-> Do not set a PIN on headless TPM2 host keys: `kix serve` passes `NoCallbacks`, so PIN-protected keys fail immediately. Note that `age-plugin-tpm 1.0.1` is marked `broken` on nixpkgs with `age >= 1.4` (upstream `age-plugin-tpm#51`; fixed in `v1.1.0`).
+> Do not set a PIN on headless TPM2 host keys: non-interactive boot cannot answer prompts, so PIN-protected keys fail immediately. Note that `age-plugin-tpm 1.0.1` is marked `broken` on nixpkgs with `age >= 1.4` (upstream `age-plugin-tpm#51`; fixed in `v1.1.0`).
 
 ### Recipient label rules (`extraRecipients` vs hosts)
 
@@ -162,7 +162,7 @@ Secret IDs must match `[A-Za-z0-9._-]+` and keep `${kix.socketDir}/${id}` under 
 | Option | Default | Description |
 | :--- | :--- | :--- |
 | `file` | `<secretsDir>/<id>.age` | Source `.age` file (files outside the flake are read but never rewritten). |
-| `materialize` | `false` | Opt into materializing onto `filesDir` before `sysinit.target` (no consumer wiring needed). |
+| `materialize` | `false` | Opt into materializing onto `filesDir` before `sysinit.target`. |
 | `name` | `<id>` | Filename under `filesDir` when `materialize = true`. |
 | `owner` | `"root"` | Owner user when `materialize = true`. |
 | `group` | owner's primary group or `"root"` | Owner group when `materialize = true`. |
@@ -188,17 +188,17 @@ kix.secrets.acme-dns = {
 security.acme.certs."example.com".environmentFile = config.kix.secrets.acme-dns.path;
 ```
 
-> Pre-`local-fs.target` / `beforeUserborn` secrets (such as `users.users.<name>.hashedPasswordFile`) are intentionally not supported; manage user password hashes outside `kix` (e.g. `initialHashedPassword`).
+> Secrets needed before `local-fs.target` (such as `users.users.<name>.hashedPasswordFile`) are not supported; manage user password hashes outside `kix` (e.g. `initialHashedPassword`).
 
 ## CLI Reference
 
-Global flag: `--non-interactive` fails immediately instead of prompting for PINs, passphrases, or confirmations (recommended for CI and agents).
+Global flag: `--non-interactive` fails immediately instead of prompting for PINs, passphrases, or confirmations (useful for scripts and CI).
 
 - **`kix-edit <name|path> [--stdin] [--seal] [-i identity] [-r recipient]...`**
   - Bare names resolve to `<secretsDir>/<name>.age`.
   - Without `--stdin`, decrypts into `$XDG_RUNTIME_DIR` or `/dev/shm` and opens `$VISUAL` (falling back to `$EDITOR`, then `vim`).
-  - With `--stdin`, reads plaintext directly into `Zeroizing<Vec<u8>>` and writes atomically (no editor or temp file).
-  - With `--seal`, requires running inside the flake's git repo with `nix` on `PATH`; changes directory to the flake root (so relative paths resolve against it), lazily builds `.#kix-seal.manifest`, and seals directly from memory after saving (no second hardware token touch or host evaluation on plain `kix-edit`).
+  - With `--stdin`, reads plaintext from stdin and writes atomically without an editor or temp file.
+  - With `--seal`, requires running inside the flake's git repo with `nix` on `PATH`; changes directory to the flake root (so relative paths resolve against it), lazily builds `.#kix-seal.manifest`, and seals from memory after saving.
 - **`kix-seal [--host <name>]... [--old-identity <path>]`**
   - Full seal refreshes source files if `extraRecipients` or `identity` changed, cleans stale cache entries, decrypts each distinct secret once, and seals per host in parallel.
   - `--host <name>` seals only the specified host(s) and skips global recipient refresh.
@@ -211,7 +211,7 @@ Global flag: `--non-interactive` fails immediately instead of prompting for PINs
 - Native `kix` keys (`age1pq1...`, `age1tagpq1...`) are post-quantum. External plugins inherit the plugin's cryptography: current `age-plugin-yubikey` (PIV) and `age-plugin-tpm` use **classic P-256**, not PQ. For committed source files in public/long-lived repos, weigh YubiKey's protection against live laptop key theft against a passphrase-protected `age-keygen -pq` key's quantum resistance.
 - On hosts with LUKS full-disk encryption, `age-plugin-tpm` offers minimal security gain over a `0600 root:root` software `age-keygen -pq` key (it does not protect against live root compromise).
 - Host `profile.json` omits `file` and `sourcePath`; source `.age` files never enter host closures.
-- `kix.service` runs as `root` (to read `0600 root:root` `hostKeys`) with `CapabilityBoundingSet = [ ]`, `AmbientCapabilities = [ ]`, `NoNewPrivileges`, `PrivateTmp`, `PrivateNetwork`, `ProtectSystem = "strict"`, `ProtectHome`, `ProtectControlGroups`, `ProtectKernelTunables`, `ProtectKernelModules`, `ProtectProc = "invisible"`, `ProcSubset = "pid"`, `MemoryDenyWriteExecute`, `RestrictSUIDSGID`, `LockPersonality`, `RestrictRealtime`, and `RestrictAddressFamilies = [ "AF_UNIX" ]`.
+- `kix.service` runs as `root` (to read `0600 root:root` `hostKeys`) with empty capabilities, `NoNewPrivileges`, `PrivateTmp`, `PrivateNetwork`, `ProtectSystem = "strict"`, `ProtectHome`, `MemoryDenyWriteExecute`, and `RestrictAddressFamilies = [ "AF_UNIX" ]` (see `nix/nixos-module.nix` for the full sandbox config).
 - Sockets live in `0700 root:root` `/run/kix/sock` with mode `0600 root:root` and `SO_PEERCRED` (`uid == 0`) verification.
 - `kix-edit` cannot prevent your editor from writing swap, undo, or backup files to disk.
 - Losing `flake.kix.identity` with `extraRecipients = [ ]` means every source secret must be regenerated; per-host sealed entries cannot recover the sources.
