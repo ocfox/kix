@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fs::{self, Permissions};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -6,6 +6,7 @@ use std::path::Path;
 
 use age::Identity;
 use anyhow::{Context, Result, anyhow};
+use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
@@ -15,29 +16,45 @@ use crate::crypto::{
 };
 use crate::materialize::{IdCache, write_secret_file};
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SyncedEntry {
+    entry: String,
+    mode: String,
+    owner: String,
+    group: String,
+}
+
+struct Target {
+    path: String,
+    spec: SyncedEntry,
+    is_credential: bool,
+}
+
 /// Decrypts all sealed secrets for this host onto the declaratively mounted
-/// `noswap` tmpfs (`/run/credstore/<id>` for `LoadCredential=` and explicit
-/// `secret.path` destinations when `materialize = true`), then removes any
-/// stale files previously managed by `kix`.
+/// `noswap,noexec` tmpfs (`/run/credstore/<id>` for `LoadCredential=` and
+/// explicit `secret.path` destinations when `materialize = true`), skipping
+/// unchanged entries and removing stale files previously managed by `kix`.
 pub fn run_sync(profile_path: &str, credstore_dir: &str, state_file: &str) -> Result<()> {
     let profile = Profile::load(profile_path)?;
     let cred_dir = Path::new(credstore_dir);
-    fs::create_dir_all(cred_dir).with_context(|| format!("creating {cred_dir:?}"))?;
-    fs::set_permissions(cred_dir, Permissions::from_mode(0o700))
-        .with_context(|| format!("chmod {cred_dir:?}"))?;
+    if !profile.secrets.is_empty() {
+        fs::create_dir_all(cred_dir).with_context(|| format!("creating {cred_dir:?}"))?;
+        fs::set_permissions(cred_dir, Permissions::from_mode(0o700))
+            .with_context(|| format!("chmod {cred_dir:?}"))?;
+    }
 
     let cache_names = read_cache_names(Path::new(&profile.cache_in_store))?;
     let cache_index = index_cache_entries(&cache_names);
-    let host_identities = if profile.secrets.is_empty() {
-        Vec::new()
-    } else {
-        load_host_identities(&profile)
-    };
+    let previous = load_state(Path::new(state_file));
+
+    // Lazy-load host keys only when at least one secret needs decryption.
+    let mut host_identities: Option<Vec<Box<dyn Identity + Send + Sync>>> = None;
 
     let mut ids = IdCache::default();
-    let mut managed = BTreeSet::new();
+    let mut managed: BTreeMap<String, SyncedEntry> = BTreeMap::new();
     let mut synced_creds = 0usize;
     let mut synced_files = 0usize;
+    let mut unchanged = 0usize;
 
     for (id, secret) in &profile.secrets {
         let entry = lookup_cache_entry(&cache_index, id).with_context(|| {
@@ -46,38 +63,84 @@ pub fn run_sync(profile_path: &str, credstore_dir: &str, state_file: &str) -> Re
                 profile.host_name
             )
         })?;
-        let enc_path = Path::new(&profile.cache_in_store).join(entry);
-        let encrypted =
-            fs::read(&enc_path).with_context(|| format!("reading cache entry {enc_path:?}"))?;
-        let plaintext = decrypt_with_identities(&encrypted, &host_identities, &profile, id)?;
 
         let cred_dest = cred_dir.join(id);
         let cred_dest_str = cred_dest
             .to_str()
             .ok_or_else(|| anyhow!("non-UTF-8 credential path {cred_dest:?}"))?;
-        write_secret_file(cred_dest_str, &plaintext, "0400", "root", "root", &mut ids)?;
-        managed.insert(cred_dest_str.to_owned());
-        synced_creds += 1;
+
+        let mut targets = vec![Target {
+            path: cred_dest_str.to_owned(),
+            spec: SyncedEntry {
+                entry: entry.to_owned(),
+                mode: "0400".to_owned(),
+                owner: "root".to_owned(),
+                group: "root".to_owned(),
+            },
+            is_credential: true,
+        }];
 
         if secret.materialize {
             if secret.path.is_empty() {
                 return Err(anyhow!("materialized secret {id:?} has empty path"));
             }
-            write_secret_file(
-                &secret.path,
-                &plaintext,
-                &secret.mode,
-                &secret.owner,
-                &secret.group,
-                &mut ids,
-            )?;
-            managed.insert(secret.path.clone());
-            synced_files += 1;
+            targets.push(Target {
+                path: secret.path.clone(),
+                spec: SyncedEntry {
+                    entry: entry.to_owned(),
+                    mode: secret.mode.clone(),
+                    owner: secret.owner.clone(),
+                    group: secret.group.clone(),
+                },
+                is_credential: false,
+            });
+        }
+
+        let dirty: Vec<bool> = targets
+            .iter()
+            .map(|t| is_dirty(&previous, &t.path, &t.spec))
+            .collect();
+
+        if !dirty.iter().any(|&d| d) {
+            unchanged += targets.len();
+            for t in targets {
+                managed.insert(t.path, t.spec);
+            }
+            continue;
+        }
+
+        let identities = host_identities.get_or_insert_with(|| load_host_identities(&profile));
+        let enc_path = Path::new(&profile.cache_in_store).join(entry);
+        let encrypted =
+            fs::read(&enc_path).with_context(|| format!("reading cache entry {enc_path:?}"))?;
+        let plaintext = decrypt_with_identities(&encrypted, identities, &profile, id)?;
+
+        for (t, need_write) in targets.into_iter().zip(dirty) {
+            if need_write {
+                write_secret_file(
+                    &t.path,
+                    &plaintext,
+                    &t.spec.mode,
+                    &t.spec.owner,
+                    &t.spec.group,
+                    &mut ids,
+                )?;
+                if t.is_credential {
+                    synced_creds += 1;
+                } else {
+                    synced_files += 1;
+                }
+            } else {
+                unchanged += 1;
+            }
+            managed.insert(t.path, t.spec);
         }
     }
 
-    let previous = load_state(Path::new(state_file));
-    for old_path in previous.difference(&managed) {
+    for old_path in previous.keys() {
+        if managed.contains_key(old_path) {
+            continue;
+        }
         let p = Path::new(old_path);
         match fs::remove_file(p) {
             Ok(()) => eprintln!("kix: removed stale secret {old_path}"),
@@ -87,8 +150,14 @@ pub fn run_sync(profile_path: &str, credstore_dir: &str, state_file: &str) -> Re
     }
 
     save_state(Path::new(state_file), &managed)?;
-    eprintln!("kix: synced {synced_creds} credential(s), {synced_files} materialized file(s)");
+    eprintln!(
+        "kix: synced {synced_creds} credential(s), {synced_files} materialized file(s) ({unchanged} unchanged)"
+    );
     Ok(())
+}
+
+fn is_dirty(previous: &BTreeMap<String, SyncedEntry>, path: &str, spec: &SyncedEntry) -> bool {
+    previous.get(path) != Some(spec) || !Path::new(path).exists()
 }
 
 fn read_cache_names(dir: &Path) -> Result<Vec<String>> {
@@ -142,14 +211,14 @@ fn decrypt_with_identities(
     ))
 }
 
-fn load_state(path: &Path) -> BTreeSet<String> {
+fn load_state(path: &Path) -> BTreeMap<String, SyncedEntry> {
     let Ok(data) = fs::read_to_string(path) else {
-        return BTreeSet::new();
+        return BTreeMap::new();
     };
     serde_json::from_str(&data).unwrap_or_default()
 }
 
-fn save_state(path: &Path, managed: &BTreeSet<String>) -> Result<()> {
+fn save_state(path: &Path, managed: &BTreeMap<String, SyncedEntry>) -> Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
