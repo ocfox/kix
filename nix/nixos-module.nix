@@ -61,6 +61,7 @@ let
     )
   );
 
+  hasCredentialSecrets = credentialSecretIds != [ ];
   allSecretIds = lib.unique (lib.attrNames cfg.secrets ++ credentialSecretIds);
   hasAnySecrets = allSecretIds != [ ];
 
@@ -72,6 +73,7 @@ let
     mode = "0400";
     owner = "root";
     group = "root";
+    credential = true;
     materialize = false;
     path = "";
   };
@@ -90,6 +92,7 @@ let
           group
           materialize
           ;
+        credential = lib.elem id credentialSecretIds;
         path = lib.optionalString s.materialize s.path;
       }
     else
@@ -454,7 +457,7 @@ in
       # - credstoreDir (0700 root:root) backs native `LoadCredential=` consumers.
       # - filesDir (0751 root:root) is mounted only when `materialize = true` is used.
       systemd.mounts =
-        lib.optional hasAnySecrets {
+        lib.optional hasCredentialSecrets {
           description = "kix noswap tmpfs for systemd credentials";
           what = "tmpfs";
           where = cfg.credstoreDir;
@@ -493,7 +496,9 @@ in
         ];
         unitConfig = {
           DefaultDependencies = "no";
-          RequiresMountsFor = [ cfg.credstoreDir ] ++ lib.optional hasMaterialized cfg.filesDir;
+          RequiresMountsFor =
+            lib.optional hasCredentialSecrets cfg.credstoreDir
+            ++ lib.optional hasMaterialized cfg.filesDir;
         };
         restartTriggers = [ profileFile ];
         path = cfg.plugins;
@@ -538,8 +543,8 @@ in
           RestrictAddressFamilies = [ "AF_UNIX" ];
           ReadWritePaths = [
             "/run/kix"
-            cfg.credstoreDir
           ]
+          ++ lib.optional hasCredentialSecrets cfg.credstoreDir
           ++ lib.optional hasMaterialized cfg.filesDir;
           CapabilityBoundingSet = lib.optionals hasNonRootMaterialized [ "CAP_CHOWN" ];
         };

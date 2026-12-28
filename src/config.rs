@@ -51,6 +51,8 @@ pub struct Secret {
     pub file: String,
     #[serde(default)]
     pub source_path: Option<String>,
+    #[serde(default = "default_true")]
+    pub credential: bool,
     #[serde(default)]
     pub materialize: bool,
     #[serde(default = "default_mode")]
@@ -61,6 +63,10 @@ pub struct Secret {
     pub group: String,
     #[serde(default)]
     pub path: String,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_mode() -> String {

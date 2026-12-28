@@ -37,7 +37,8 @@ struct Target {
 pub fn run_sync(profile_path: &str, credstore_dir: &str, state_file: &str) -> Result<()> {
     let profile = Profile::load(profile_path)?;
     let cred_dir = Path::new(credstore_dir);
-    if !profile.secrets.is_empty() {
+    let has_credentials = profile.secrets.values().any(|s| s.credential);
+    if has_credentials {
         fs::create_dir_all(cred_dir).with_context(|| format!("creating {cred_dir:?}"))?;
         fs::set_permissions(cred_dir, Permissions::from_mode(0o700))
             .with_context(|| format!("chmod {cred_dir:?}"))?;
@@ -64,21 +65,23 @@ pub fn run_sync(profile_path: &str, credstore_dir: &str, state_file: &str) -> Re
             )
         })?;
 
-        let cred_dest = cred_dir.join(id);
-        let cred_dest_str = cred_dest
-            .to_str()
-            .ok_or_else(|| anyhow!("non-UTF-8 credential path {cred_dest:?}"))?;
-
-        let mut targets = vec![Target {
-            path: cred_dest_str.to_owned(),
-            spec: SyncedEntry {
-                entry: entry.to_owned(),
-                mode: "0400".to_owned(),
-                owner: "root".to_owned(),
-                group: "root".to_owned(),
-            },
-            is_credential: true,
-        }];
+        let mut targets = Vec::new();
+        if secret.credential {
+            let cred_dest = cred_dir.join(id);
+            let cred_dest_str = cred_dest
+                .to_str()
+                .ok_or_else(|| anyhow!("non-UTF-8 credential path {cred_dest:?}"))?;
+            targets.push(Target {
+                path: cred_dest_str.to_owned(),
+                spec: SyncedEntry {
+                    entry: entry.to_owned(),
+                    mode: "0400".to_owned(),
+                    owner: "root".to_owned(),
+                    group: "root".to_owned(),
+                },
+                is_credential: true,
+            });
+        }
 
         if secret.materialize {
             if secret.path.is_empty() {
@@ -94,6 +97,10 @@ pub fn run_sync(profile_path: &str, credstore_dir: &str, state_file: &str) -> Re
                 },
                 is_credential: false,
             });
+        }
+
+        if targets.is_empty() {
+            continue;
         }
 
         let dirty: Vec<bool> = targets
