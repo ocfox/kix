@@ -1,0 +1,19 @@
+[package]
+name = "kix-sync"
+version = "3.0.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "Minimal host runtime for kix v3 secrets"
+
+[features]
+default = []
+plugins = ["dep:age"]
+
+[dependencies]
+age = { version = "0.13.0", optional = true, default-features = false, features = ["plugin"] }
+getrandom = "0.4"
+kix-format = { path = "../kix-format" }
+libc = "0.2"
+rustix = { version = "1", features = ["fs"] }
+zeroize = "1"
