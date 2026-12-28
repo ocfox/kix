@@ -79,7 +79,7 @@ pub fn load_or_init_repo_key(
     }
 
     let (_, recips) = recipient_set(manifest, master, callbacks)?;
-    let key = generate_random_key()?;
+    let key = generate_random_key().map_err(anyhow::Error::msg)?;
     let ct = encrypt_age(&*key, &recips).context("encrypting repo master key")?;
     if let Some(parent) = master_path.parent() {
         fs::create_dir_all(parent).with_context(|| format!("creating {parent:?}"))?;
@@ -182,7 +182,7 @@ pub fn refresh_recipients(
             .with_context(|| format!("decrypting {master_path:?} for re-encryption"))?;
         decode_repo_key(&plain, &master_path)?
     } else {
-        generate_random_key()?
+        generate_random_key().map_err(anyhow::Error::msg)?
     };
     let new_master_ct =
         encrypt_age(&*repo_key, &recips).context("re-encrypting repo master key")?;

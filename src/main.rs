@@ -1,12 +1,9 @@
 mod config;
 mod crypto;
 mod edit;
-mod materialize;
-mod mem;
 mod recipients;
 mod seal;
 mod status;
-mod sync;
 mod v3;
 
 use std::path::PathBuf;
@@ -76,18 +73,6 @@ enum Commands {
         #[arg(long)]
         stdin: bool,
     },
-    /// Decrypt host secrets atomically onto noswap,noexec tmpfs (/run/credstore and materialized paths)
-    Sync {
-        /// Profile of the host to sync
-        #[arg(short, long)]
-        profile: String,
-        /// Destination credstore directory (0700 root:root)
-        #[arg(long, default_value = "/run/credstore")]
-        credstore_dir: String,
-        /// State file tracking previously managed files for stale cleanup
-        #[arg(long, default_value = "/run/kix/synced.json")]
-        state_file: String,
-    },
 }
 
 fn main() {
@@ -127,11 +112,6 @@ fn main() {
             from_stdin: stdin,
             non_interactive: ni,
         }),
-        Commands::Sync {
-            profile,
-            credstore_dir,
-            state_file,
-        } => sync::run_sync(&profile, &credstore_dir, &state_file),
     };
 
     if let Err(err) = res {

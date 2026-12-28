@@ -13,9 +13,9 @@ use crate::crypto::{
 };
 use crate::recipients::{load_or_init_repo_key, refresh_recipients, report_foreign};
 use crate::v3::{
-    FORMAT_VERSION, HOST_KEY_NAME, HostIndex, INDEX_NAME, IndexEntry, KEY_LEN, MASTER_KEY_NAME,
-    compute_digest, derive_commit_key, derive_host_key, encode_host_envelope, encrypt_blob,
-    secret_blob_name,
+    FORMAT_VERSION, HostIndex, INDEX_NAME, IndexEntry, KEY_LEN, MASTER_KEY_NAME, compute_digest,
+    derive_commit_key, derive_host_key, encapsulate_host_key, encode_age_envelope, encrypt_blob,
+    host_key_name, parse_pq_recipient, secret_blob_name,
 };
 
 pub fn run_seal(
@@ -117,7 +117,7 @@ pub fn run_seal(
         let host_dir = Path::new(&manifest.cache).join(&p.host_name);
         let prev_index = HostIndex::load(&host_dir.join(INDEX_NAME))?;
         let pubkey_sha = sha256_hex(p.host_pubkey.trim().as_bytes());
-        let key_path = host_dir.join(HOST_KEY_NAME);
+        let key_path = host_dir.join(host_key_name(&p.host_pubkey));
 
         let (epoch, force_blobs) = match (&prev_index, rekey) {
             (Some(prev), true) => (prev.epoch.saturating_add(1), true),
@@ -197,13 +197,15 @@ pub fn run_seal(
 
         if hp.need_key_envelope {
             ensure_dir(&mut dir_ready)?;
-            let recip = parse_recipient(&p.host_pubkey, callbacks.clone())
-                .with_context(|| format!("parsing host {:?} recipient", p.host_name))?;
-            let env = encode_host_envelope(hp.epoch, &host_key);
-            let env_ct = encrypt_age(&*env, &[recip])
-                .with_context(|| format!("encrypting host key for {:?}", p.host_name))?;
-            let env_path = host_dir.join(HOST_KEY_NAME);
-            crate::edit::write_file_atomic(&env_path, &env_ct, 0o644)
+            let env_bytes = write_host_key_envelope(
+                &p.host_name,
+                &p.host_pubkey,
+                hp.epoch,
+                &host_key,
+                callbacks.clone(),
+            )?;
+            let env_path = host_dir.join(host_key_name(&p.host_pubkey));
+            crate::edit::write_file_atomic(&env_path, &env_bytes, 0o644)
                 .with_context(|| format!("writing {env_path:?}"))?;
             to_add.push(env_path);
             eprintln!(
@@ -220,6 +222,7 @@ pub fn run_seal(
                 ensure_dir(&mut dir_ready)?;
                 let pt = &plaintexts[src];
                 let blob = encrypt_blob(&host_key, &p.host_name, id, hp.epoch, pt)
+                    .map_err(anyhow::Error::msg)
                     .with_context(|| format!("encrypting {id:?} for host {:?}", p.host_name))?;
                 let dst = host_dir.join(secret_blob_name(id));
                 crate::edit::write_file_atomic(&dst, &blob, 0o644)
@@ -271,7 +274,7 @@ pub fn run_seal(
 
         // Remove stale `.kix` blobs only after all replacements and the new index are written.
         let mut keep: BTreeSet<String> = p.secrets.keys().map(|id| secret_blob_name(id)).collect();
-        keep.insert(HOST_KEY_NAME.to_owned());
+        keep.insert(host_key_name(&p.host_pubkey).to_owned());
         keep.insert(INDEX_NAME.to_owned());
         cleanup_host_dir(&host_dir, &keep)?;
     }
@@ -394,20 +397,24 @@ pub fn seal_in_memory(
         fs::create_dir_all(&host_dir)
             .with_context(|| format!("creating cache dir {host_dir:?}"))?;
 
-        let env_path = host_dir.join(HOST_KEY_NAME);
+        let env_name = host_key_name(&p.host_pubkey);
+        let env_path = host_dir.join(env_name);
         if !env_path.exists() || index.host_pubkey_sha256 != pubkey_sha {
-            let recip = parse_recipient(&p.host_pubkey, callbacks.clone())
-                .with_context(|| format!("parsing host {:?} recipient", p.host_name))?;
-            let env = encode_host_envelope(index.epoch, &host_key);
-            let env_ct = encrypt_age(&*env, &[recip])
-                .with_context(|| format!("encrypting host key for {:?}", p.host_name))?;
-            crate::edit::write_file_atomic(&env_path, &env_ct, 0o644)?;
+            let env_bytes = write_host_key_envelope(
+                &p.host_name,
+                &p.host_pubkey,
+                index.epoch,
+                &host_key,
+                callbacks.clone(),
+            )?;
+            crate::edit::write_file_atomic(&env_path, &env_bytes, 0o644)?;
             index.host_pubkey_sha256 = pubkey_sha;
             to_add.push(env_path);
         }
 
         for id in matching_ids {
             let blob = encrypt_blob(&host_key, &p.host_name, &id, index.epoch, plaintext)
+                .map_err(anyhow::Error::msg)
                 .with_context(|| format!("encrypting {id:?} for host {:?}", p.host_name))?;
             let dst = host_dir.join(secret_blob_name(&id));
             crate::edit::write_file_atomic(&dst, &blob, 0o644)?;
@@ -511,6 +518,27 @@ fn decrypt_once_parallel(
     Ok(out.into_inner().unwrap())
 }
 
+fn write_host_key_envelope(
+    host_name: &str,
+    host_pubkey: &str,
+    epoch: u32,
+    host_key: &[u8; KEY_LEN],
+    callbacks: KixCallbacks,
+) -> Result<Vec<u8>> {
+    if host_pubkey.trim().starts_with("age1pq1") {
+        let pk = parse_pq_recipient(host_pubkey)
+            .map_err(|e| anyhow::anyhow!("parsing host {host_name:?} PQ recipient: {e}"))?;
+        encapsulate_host_key(&pk, host_name, epoch, host_key)
+            .map_err(|e| anyhow::anyhow!("encapsulating host key for {host_name:?}: {e}"))
+    } else {
+        let recip = parse_recipient(host_pubkey, callbacks)
+            .with_context(|| format!("parsing host {host_name:?} recipient"))?;
+        let env = encode_age_envelope(epoch, host_key);
+        encrypt_age(&*env, &[recip])
+            .with_context(|| format!("encrypting host key for {host_name:?}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -520,7 +548,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let old = dir.path().join("old.kix");
         let keep_blob = dir.path().join("db.kix");
-        let keep_key = dir.path().join(HOST_KEY_NAME);
+        let keep_key = dir.path().join(crate::v3::PQ_HOST_KEY_NAME);
         let keep_idx = dir.path().join(INDEX_NAME);
 
         fs::write(&old, b"old").unwrap();
@@ -528,7 +556,7 @@ mod tests {
         fs::write(&keep_key, b"key").unwrap();
         fs::write(&keep_idx, b"{}").unwrap();
 
-        let keep: BTreeSet<String> = ["db.kix", HOST_KEY_NAME, INDEX_NAME]
+        let keep: BTreeSet<String> = ["db.kix", crate::v3::PQ_HOST_KEY_NAME, INDEX_NAME]
             .into_iter()
             .map(str::to_owned)
             .collect();

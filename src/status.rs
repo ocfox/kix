@@ -7,7 +7,7 @@ use serde::Serialize;
 
 use crate::config::{Manifest, Profile};
 use crate::crypto::sha256_hex;
-use crate::v3::{HOST_KEY_NAME, HostIndex, INDEX_NAME, MASTER_KEY_NAME, secret_blob_name};
+use crate::v3::{HostIndex, INDEX_NAME, MASTER_KEY_NAME, host_key_name, secret_blob_name};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -53,7 +53,7 @@ pub fn run_status(manifest_path: &str, hosts: &[String], as_json: bool) -> Resul
     for p in profiles {
         let host_dir = Path::new(&manifest.cache).join(&p.host_name);
         let index = HostIndex::load(&host_dir.join(INDEX_NAME))?;
-        let key_exists = host_dir.join(HOST_KEY_NAME).exists();
+        let key_exists = host_dir.join(host_key_name(&p.host_pubkey)).exists();
         let pubkey_sha = sha256_hex(p.host_pubkey.trim().as_bytes());
         let host_ready = master_present
             && key_exists

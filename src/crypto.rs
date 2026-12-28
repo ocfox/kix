@@ -1,16 +1,15 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
-use std::path::Path;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 use age::armor::ArmoredReader;
 use age::cli_common::UiCallbacks;
 use age::secrecy::SecretString;
-use age::{Callbacks, Decryptor, Encryptor, Identity, NoCallbacks, Recipient, plugin, pq, scrypt};
+use age::{Callbacks, Decryptor, Encryptor, Identity, Recipient, plugin, pq, scrypt};
 use anyhow::{Context, Result, anyhow, bail};
-use sha2::{Digest, Sha256};
+pub use kix_format::sha256_hex;
 use zeroize::Zeroizing;
 
 pub const PLUGIN_STAMP_PREFIX: &str = "plugin:";
@@ -255,42 +254,6 @@ fn parse_encrypted_identity_file(
     parse_identities_bytes(&plain, name, callbacks, false)
 }
 
-/// Parses a host key file for `kix sync` (PQ `AGE-SECRET-KEY-PQ-1...` or plugin identity).
-pub fn parse_host_key_identities(path: &Path) -> Result<Vec<Box<dyn Identity + Send + Sync>>> {
-    let data =
-        Zeroizing::new(fs::read(path).with_context(|| format!("reading host key {path:?}"))?);
-    crate::mem::mark_dontdump(&data);
-    if data.starts_with(b"-----BEGIN") {
-        bail!(
-            "SSH host key {path:?} is not supported in kix; use age-keygen -pq or age-plugin-tpm"
-        );
-    }
-
-    let text = std::str::from_utf8(&data)
-        .with_context(|| format!("age host key {path:?} is not valid UTF-8"))?;
-    let mut out: Vec<Box<dyn Identity + Send + Sync>> = Vec::new();
-    for line in text.lines() {
-        let line = line.trim_end_matches('\r');
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if let Ok(id) = line.parse::<pq::Identity>() {
-            out.push(Box::new(id));
-        } else if let Ok(id) = line.parse::<plugin::Identity>() {
-            let p =
-                plugin::IdentityPluginV1::new(id.plugin(), std::slice::from_ref(&id), NoCallbacks)
-                    .map_err(|e| anyhow!("resolving host plugin {:?}: {e}", id.plugin()))?;
-            out.push(Box::new(p));
-        } else {
-            bail!("unsupported or unrecognized identity line in {path:?}");
-        }
-    }
-    if out.is_empty() {
-        bail!("no identities found in {path:?}");
-    }
-    Ok(out)
-}
-
 pub fn parse_recipient(s: &str, callbacks: KixCallbacks) -> Result<Box<dyn Recipient + Send>> {
     let s = s.trim();
     if s.starts_with("age1pq1") {
@@ -366,12 +329,6 @@ pub fn decrypt_age(
     }
 }
 
-pub fn sha256_hex(data: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    hex::encode(hasher.finalize())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -398,7 +355,8 @@ mod tests {
 
     #[test]
     fn parse_host_key_accepts_pq_fixture() {
-        let ids = parse_host_key_identities(Path::new("tests/fixtures/host.key")).unwrap();
+        let data = fs::read("tests/fixtures/host.key").unwrap();
+        let ids = kix_format::parse_pq_identity_file_bytes(&data).unwrap();
         assert_eq!(ids.len(), 1);
     }
 
@@ -423,15 +381,5 @@ mod tests {
             err.contains("age1yubikey1"),
             "unexpected error for age1tag1: {err}"
         );
-    }
-
-    #[test]
-    fn parse_permissions_checks_bounds() {
-        assert_eq!(
-            crate::materialize::parse_permissions("0400").unwrap(),
-            0o400
-        );
-        assert_eq!(crate::materialize::parse_permissions("640").unwrap(), 0o640);
-        assert!(crate::materialize::parse_permissions("4755").is_err());
     }
 }

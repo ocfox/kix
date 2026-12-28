@@ -31,17 +31,7 @@ pub struct Profile {
     pub host_name: String,
     pub host_pubkey: String,
     #[serde(default)]
-    pub host_keys: Vec<HostKey>,
-    #[serde(default)]
-    pub cache_in_store: String,
-    #[serde(default)]
     pub secrets: BTreeMap<String, Secret>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HostKey {
-    pub path: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -51,30 +41,8 @@ pub struct Secret {
     pub file: String,
     #[serde(default)]
     pub source_path: Option<String>,
-    #[serde(default = "default_true")]
-    pub credential: bool,
     #[serde(default)]
     pub materialize: bool,
-    #[serde(default = "default_mode")]
-    pub mode: String,
-    #[serde(default = "default_root")]
-    pub owner: String,
-    #[serde(default = "default_root")]
-    pub group: String,
-    #[serde(default)]
-    pub path: String,
-}
-
-fn default_true() -> bool {
-    true
-}
-
-fn default_mode() -> String {
-    "0400".to_owned()
-}
-
-fn default_root() -> String {
-    "root".to_owned()
 }
 
 impl Secret {
