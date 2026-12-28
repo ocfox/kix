@@ -8,6 +8,7 @@ mod recipients;
 mod seal;
 mod status;
 mod sync;
+mod v3;
 
 use std::path::PathBuf;
 
