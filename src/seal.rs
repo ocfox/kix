@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, anyhow, bail};
 use zeroize::Zeroizing;
@@ -93,8 +94,213 @@ pub fn run_seal(
         }
     }
 
-    for p in &profiles {
-        let host_dir = Path::new(&manifest.cache).join(&p.host_name);
+    let mut missing: BTreeMap<String, HostPlan> = BTreeMap::new();
+    for (host_id, host_plan) in &plan {
+        for (id, (src, path)) in host_plan {
+            if !path.exists() {
+                missing
+                    .entry(host_id.clone())
+                    .or_default()
+                    .insert(id.clone(), (src.clone(), path.clone()));
+            }
+        }
+    }
+
+    if missing.is_empty() {
+        cleanup_stale_cache(&manifest.cache, &profiles, &current)?;
+        eprintln!("kix: seal complete (everything up to date)");
+        report_foreign(&foreign);
+        return Ok(());
+    }
+
+    let host_pubkeys: BTreeMap<String, String> = profiles
+        .iter()
+        .map(|p| (p.host_name.clone(), p.host_pubkey.clone()))
+        .collect();
+
+    // Decrypt each distinct secret exactly once. Serialize for plugin identities
+    // so hardware tokens see a single predictable sequence (and single PIN prompt);
+    // parallelize for software PQ identities.
+    let plaintexts = if master.is_plugin() {
+        let master_id = master.to_age_identity(callbacks.clone())?;
+        decrypt_once_serial(&ciphertexts, &missing, master_id)?
+    } else {
+        decrypt_once_parallel(&ciphertexts, &missing, &master, &callbacks)?
+    };
+
+    // Encrypt missing entries across a bounded worker pool (pure CPU for PQ hosts).
+    let (plugin_hosts, pq_jobs) = partition_encrypt_jobs(&missing, &host_pubkeys);
+    let errors: Mutex<Vec<anyhow::Error>> = Mutex::new(Vec::new());
+    let sealed_paths: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    let next_job = AtomicUsize::new(0);
+    let worker_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(pq_jobs.len());
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let pq_jobs = &pq_jobs;
+            let host_pubkeys = &host_pubkeys;
+            let plaintexts = &plaintexts;
+            let errors = &errors;
+            let sealed_paths = &sealed_paths;
+            let next_job = &next_job;
+            let cb = callbacks.clone();
+            scope.spawn(move || {
+                let mut recip_cache: BTreeMap<&str, [Box<dyn age::Recipient + Send>; 1]> =
+                    BTreeMap::new();
+                loop {
+                    let idx = next_job.fetch_add(1, Ordering::Relaxed);
+                    let Some(job) = pq_jobs.get(idx) else {
+                        break;
+                    };
+                    if !recip_cache.contains_key(job.host_id) {
+                        match parse_recipient(&host_pubkeys[job.host_id], cb.clone()) {
+                            Ok(r) => {
+                                recip_cache.insert(job.host_id, [r]);
+                            }
+                            Err(e) => {
+                                errors
+                                    .lock()
+                                    .unwrap()
+                                    .push(anyhow!("parsing host {:?} recipient: {e}", job.host_id));
+                                continue;
+                            }
+                        }
+                    }
+                    let recips = &recip_cache[job.host_id];
+                    match write_sealed_entry(
+                        &plaintexts[job.src],
+                        recips,
+                        job.host_id,
+                        job.id,
+                        job.dst,
+                    ) {
+                        Ok(()) => {
+                            sealed_paths.lock().unwrap().push(job.dst.to_path_buf());
+                            eprintln!("kix: sealed {} -> {}", job.id, job.host_id);
+                        }
+                        Err(e) => errors.lock().unwrap().push(e),
+                    }
+                }
+            });
+        }
+
+        for (host_id, secs) in &plugin_hosts {
+            let host_pubkey = &host_pubkeys[*host_id];
+            let plaintexts = &plaintexts;
+            let errors = &errors;
+            let sealed_paths = &sealed_paths;
+            let cb = callbacks.clone();
+            scope.spawn(move || {
+                let recip = match parse_recipient(host_pubkey, cb) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        errors
+                            .lock()
+                            .unwrap()
+                            .push(anyhow!("parsing host {host_id:?} recipient: {e}"));
+                        return;
+                    }
+                };
+                let recips = [recip];
+                for (id, (src, dst)) in *secs {
+                    match write_sealed_entry(&plaintexts[src], &recips, host_id, id, dst) {
+                        Ok(()) => {
+                            sealed_paths.lock().unwrap().push(dst.clone());
+                            eprintln!("kix: sealed {id} -> {host_id}");
+                        }
+                        Err(e) => errors.lock().unwrap().push(e),
+                    }
+                }
+            });
+        }
+    });
+
+    let errs = errors.into_inner().unwrap();
+    if !errs.is_empty() {
+        let msgs: Vec<String> = errs.iter().map(ToString::to_string).collect();
+        bail!("{}", msgs.join("\n"));
+    }
+
+    // Only delete outdated cache entries once every replacement is safely written.
+    cleanup_stale_cache(&manifest.cache, &profiles, &current)?;
+
+    let mut to_add = sealed_paths.into_inner().unwrap();
+    if hosts.is_empty() {
+        let stamp_path = Path::new(&manifest.cache).join(crate::recipients::STAMP_NAME);
+        if stamp_path.exists() {
+            to_add.push(stamp_path);
+        }
+    }
+    git_intent_to_add_many(&to_add);
+    eprintln!("kix: seal complete");
+    report_foreign(&foreign);
+    Ok(())
+}
+
+struct EncryptJob<'a> {
+    host_id: &'a str,
+    id: &'a str,
+    src: &'a str,
+    dst: &'a Path,
+}
+
+fn is_plugin_recipient(s: &str) -> bool {
+    let s = s.trim();
+    s.starts_with("age1")
+        && !s.starts_with("age1pq1")
+        && !s.starts_with("age1tagpq1")
+        && s.matches('1').count() > 1
+}
+
+fn partition_encrypt_jobs<'a>(
+    missing: &'a BTreeMap<String, HostPlan>,
+    host_pubkeys: &BTreeMap<String, String>,
+) -> (Vec<(&'a str, &'a HostPlan)>, Vec<EncryptJob<'a>>) {
+    let mut plugin_hosts = Vec::new();
+    let mut pq_jobs = Vec::new();
+    for (host_id, secs) in missing {
+        if is_plugin_recipient(&host_pubkeys[host_id]) {
+            plugin_hosts.push((host_id.as_str(), secs));
+        } else {
+            for (id, (src, dst)) in secs {
+                pq_jobs.push(EncryptJob {
+                    host_id: host_id.as_str(),
+                    id: id.as_str(),
+                    src: src.as_str(),
+                    dst: dst.as_path(),
+                });
+            }
+        }
+    }
+    (plugin_hosts, pq_jobs)
+}
+
+fn write_sealed_entry(
+    plaintext: &[u8],
+    recips: &[Box<dyn age::Recipient + Send>],
+    host_id: &str,
+    id: &str,
+    dst: &Path,
+) -> Result<()> {
+    let encrypted = encrypt_age(plaintext, recips)
+        .with_context(|| format!("encrypting {id:?} for host {host_id:?}"))?;
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("creating cache dir for {id:?}"))?;
+    }
+    crate::edit::write_file_atomic(dst, &encrypted, 0o644)
+        .with_context(|| format!("writing {dst:?}"))
+}
+
+fn cleanup_stale_cache(
+    cache_root: &str,
+    profiles: &[Profile],
+    current: &BTreeSet<PathBuf>,
+) -> Result<()> {
+    for p in profiles {
+        let host_dir = Path::new(cache_root).join(&p.host_name);
         let entries = match fs::read_dir(&host_dir) {
             Ok(e) => e,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -113,95 +319,6 @@ pub fn run_seal(
             }
         }
     }
-
-    let mut missing: BTreeMap<String, HostPlan> = BTreeMap::new();
-    for (host_id, host_plan) in &plan {
-        for (id, (src, path)) in host_plan {
-            if !path.exists() {
-                missing
-                    .entry(host_id.clone())
-                    .or_default()
-                    .insert(id.clone(), (src.clone(), path.clone()));
-            }
-        }
-    }
-
-    if missing.is_empty() {
-        eprintln!("kix: seal complete (everything up to date)");
-        report_foreign(&foreign);
-        return Ok(());
-    }
-
-    let host_pubkeys: BTreeMap<String, String> = profiles
-        .iter()
-        .map(|p| (p.host_name.clone(), p.host_pubkey.clone()))
-        .collect();
-
-    // Decrypt each distinct secret exactly once, serially (plugin/YubiKey friendly).
-    let master_id = master.to_age_identity(callbacks.clone())?;
-    let plaintexts = decrypt_once(&ciphertexts, &missing, master_id)?;
-
-    // Encrypt per host in parallel (pure CPU).
-    let errors: Mutex<Vec<anyhow::Error>> = Mutex::new(Vec::new());
-    let sealed_paths: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
-    std::thread::scope(|scope| {
-        for (host_id, secs) in &missing {
-            let host_pubkey = &host_pubkeys[host_id];
-            let plaintexts = &plaintexts;
-            let errors = &errors;
-            let sealed_paths = &sealed_paths;
-            let cb = callbacks.clone();
-            scope.spawn(move || {
-                let recip = match parse_recipient(host_pubkey, cb) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        errors
-                            .lock()
-                            .unwrap()
-                            .push(anyhow!("parsing host {host_id:?} recipient: {e}"));
-                        return;
-                    }
-                };
-                let recips = [recip];
-                for (id, (src, dst)) in secs {
-                    let res = (|| -> Result<()> {
-                        let encrypted = encrypt_age(&plaintexts[src], &recips)
-                            .with_context(|| format!("encrypting {id:?} for host {host_id:?}"))?;
-                        if let Some(parent) = dst.parent() {
-                            fs::create_dir_all(parent)
-                                .with_context(|| format!("creating cache dir for {id:?}"))?;
-                        }
-                        crate::edit::write_file_atomic(dst, &encrypted, 0o644)
-                            .with_context(|| format!("writing {dst:?}"))
-                    })();
-                    match res {
-                        Ok(()) => {
-                            sealed_paths.lock().unwrap().push(dst.clone());
-                            eprintln!("kix: sealed {id} -> {host_id}");
-                        }
-                        Err(e) => errors.lock().unwrap().push(e),
-                    }
-                }
-            });
-        }
-    });
-
-    let errs = errors.into_inner().unwrap();
-    if !errs.is_empty() {
-        let msgs: Vec<String> = errs.iter().map(ToString::to_string).collect();
-        bail!("{}", msgs.join("\n"));
-    }
-
-    let mut to_add = sealed_paths.into_inner().unwrap();
-    if hosts.is_empty() {
-        let stamp_path = Path::new(&manifest.cache).join(crate::recipients::STAMP_NAME);
-        if stamp_path.exists() {
-            to_add.push(stamp_path);
-        }
-    }
-    git_intent_to_add_many(&to_add);
-    eprintln!("kix: seal complete");
-    report_foreign(&foreign);
     Ok(())
 }
 
@@ -300,7 +417,7 @@ fn remove_stale_cache_entries(host_dir: &Path, id: &str, keep: &Path) {
     }
 }
 
-fn decrypt_once(
+fn decrypt_once_serial(
     ciphertexts: &BTreeMap<String, Vec<u8>>,
     missing: &BTreeMap<String, HostPlan>,
     identity: Box<dyn age::Identity + Send + Sync>,
@@ -318,6 +435,72 @@ fn decrypt_once(
         }
     }
     Ok(plaintexts)
+}
+
+fn decrypt_once_parallel(
+    ciphertexts: &BTreeMap<String, Vec<u8>>,
+    missing: &BTreeMap<String, HostPlan>,
+    master: &crate::crypto::LoadedIdentity,
+    callbacks: &KixCallbacks,
+) -> Result<BTreeMap<String, Zeroizing<Vec<u8>>>> {
+    let mut unique: BTreeMap<&str, &str> = BTreeMap::new();
+    for secs in missing.values() {
+        for (secret_id, (src, _)) in secs {
+            unique.entry(src.as_str()).or_insert(secret_id.as_str());
+        }
+    }
+    let work: Vec<(&str, &str)> = unique.into_iter().collect();
+    if work.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let worker_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(work.len());
+    let next = AtomicUsize::new(0);
+    let out: Mutex<BTreeMap<String, Zeroizing<Vec<u8>>>> = Mutex::new(BTreeMap::new());
+    let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+
+    let master_id = master.to_age_identity(callbacks.clone())?;
+    let ids = vec![master_id];
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let work = &work;
+            let next = &next;
+            let ids = &ids;
+            let out = &out;
+            let first_err = &first_err;
+            scope.spawn(move || {
+                loop {
+                    if first_err.lock().unwrap().is_some() {
+                        break;
+                    }
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(src, secret_id)) = work.get(idx) else {
+                        break;
+                    };
+                    match decrypt_age(&ciphertexts[src], ids) {
+                        Ok(plain) => {
+                            out.lock().unwrap().insert(src.to_owned(), plain);
+                        }
+                        Err(e) => {
+                            let mut slot = first_err.lock().unwrap();
+                            if slot.is_none() {
+                                *slot =
+                                    Some(e.context(format!("decrypting {secret_id:?} ({src})")));
+                            }
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some(err) = first_err.into_inner().unwrap() {
+        return Err(err);
+    }
+    Ok(out.into_inner().unwrap())
 }
 
 #[cfg(test)]
