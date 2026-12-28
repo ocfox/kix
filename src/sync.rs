@@ -11,14 +11,16 @@ use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
 use crate::config::Profile;
-use crate::crypto::{
-    decrypt_age, index_cache_entries, lookup_cache_entry, parse_host_key_identities,
-};
+use crate::crypto::{decrypt_age, parse_host_key_identities};
 use crate::materialize::{IdCache, write_secret_file};
+use crate::v3::{
+    HOST_KEY_NAME, HostIndex, INDEX_NAME, KEY_LEN, decode_host_envelope, decrypt_blob,
+    secret_blob_name,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct SyncedEntry {
-    entry: String,
+    digest: String,
     mode: String,
     owner: String,
     group: String,
@@ -30,10 +32,9 @@ struct Target {
     is_credential: bool,
 }
 
-/// Decrypts all sealed secrets for this host onto the declaratively mounted
-/// `noswap,noexec` tmpfs (`/run/credstore/<id>` for `LoadCredential=` and
-/// explicit `secret.path` destinations when `materialize = true`), skipping
-/// unchanged entries and removing stale files previously managed by `kix`.
+/// Decrypts all dirty sealed secrets for this host using a single KEM
+/// decapsulation of `.key.age` followed by per-secret XChaCha20-Poly1305
+/// decryption onto declaratively mounted `noswap,noexec` tmpfs.
 pub fn run_sync(profile_path: &str, credstore_dir: &str, state_file: &str) -> Result<()> {
     crate::mem::harden_process();
     let profile = Profile::load(profile_path)?;
@@ -45,12 +46,12 @@ pub fn run_sync(profile_path: &str, credstore_dir: &str, state_file: &str) -> Re
             .with_context(|| format!("chmod {cred_dir:?}"))?;
     }
 
-    let cache_names = read_cache_names(Path::new(&profile.cache_in_store))?;
-    let cache_index = index_cache_entries(&cache_names);
+    let cache_dir = Path::new(&profile.cache_in_store);
+    let index = HostIndex::load_required(&cache_dir.join(INDEX_NAME))?;
     let previous = load_state(Path::new(state_file));
 
-    // Lazy-load host keys only when at least one secret needs decryption.
-    let mut host_identities: Option<Vec<Box<dyn Identity + Send + Sync>>> = None;
+    // Decrypt `.key.age` lazily and at most once per sync invocation.
+    let mut host_key: Option<(u32, Zeroizing<[u8; KEY_LEN]>)> = None;
 
     let mut ids = IdCache::default();
     let mut managed: BTreeMap<String, SyncedEntry> = BTreeMap::new();
@@ -59,8 +60,8 @@ pub fn run_sync(profile_path: &str, credstore_dir: &str, state_file: &str) -> Re
     let mut unchanged = 0usize;
 
     for (id, secret) in &profile.secrets {
-        let entry = lookup_cache_entry(&cache_index, id).with_context(|| {
-            format!(
+        let entry = index.secrets.get(id).ok_or_else(|| {
+            anyhow!(
                 "{id:?} was not sealed for host {:?}, or the build is older than the cache",
                 profile.host_name
             )
@@ -75,7 +76,7 @@ pub fn run_sync(profile_path: &str, credstore_dir: &str, state_file: &str) -> Re
             targets.push(Target {
                 path: cred_dest_str.to_owned(),
                 spec: SyncedEntry {
-                    entry: entry.to_owned(),
+                    digest: entry.digest.clone(),
                     mode: "0400".to_owned(),
                     owner: "root".to_owned(),
                     group: "root".to_owned(),
@@ -91,7 +92,7 @@ pub fn run_sync(profile_path: &str, credstore_dir: &str, state_file: &str) -> Re
             targets.push(Target {
                 path: secret.path.clone(),
                 spec: SyncedEntry {
-                    entry: entry.to_owned(),
+                    digest: entry.digest.clone(),
                     mode: secret.mode.clone(),
                     owner: secret.owner.clone(),
                     group: secret.group.clone(),
@@ -117,11 +118,19 @@ pub fn run_sync(profile_path: &str, credstore_dir: &str, state_file: &str) -> Re
             continue;
         }
 
-        let identities = host_identities.get_or_insert_with(|| load_host_identities(&profile));
-        let enc_path = Path::new(&profile.cache_in_store).join(entry);
-        let encrypted =
-            fs::read(&enc_path).with_context(|| format!("reading cache entry {enc_path:?}"))?;
-        let plaintext = decrypt_with_identities(&encrypted, identities, &profile, id)?;
+        let (epoch, hk) = match &host_key {
+            Some((e, k)) => (*e, k),
+            None => {
+                let loaded = unlock_host_key(cache_dir, &profile, index.epoch)?;
+                let (e, k) = host_key.insert(loaded);
+                (*e, &*k)
+            }
+        };
+
+        let blob_path = cache_dir.join(secret_blob_name(id));
+        let blob =
+            fs::read(&blob_path).with_context(|| format!("reading cache blob {blob_path:?}"))?;
+        let plaintext = decrypt_blob(hk, &profile.host_name, id, epoch, &blob)?;
         crate::mem::mark_dontdump(&plaintext);
 
         for (t, need_write) in targets.into_iter().zip(dirty) {
@@ -165,22 +174,44 @@ pub fn run_sync(profile_path: &str, credstore_dir: &str, state_file: &str) -> Re
     Ok(())
 }
 
-fn is_dirty(previous: &BTreeMap<String, SyncedEntry>, path: &str, spec: &SyncedEntry) -> bool {
-    previous.get(path) != Some(spec) || !Path::new(path).exists()
+fn unlock_host_key(
+    cache_dir: &Path,
+    profile: &Profile,
+    expected_epoch: u32,
+) -> Result<(u32, Zeroizing<[u8; KEY_LEN]>)> {
+    let identities = load_host_identities(profile);
+    let key_path = cache_dir.join(HOST_KEY_NAME);
+    let encrypted =
+        fs::read(&key_path).with_context(|| format!("reading host key envelope {key_path:?}"))?;
+    let raw = decrypt_age(&encrypted, &identities).map_err(|_| {
+        let key_list = if profile.host_keys.is_empty() {
+            "none configured".to_owned()
+        } else {
+            profile
+                .host_keys
+                .iter()
+                .map(|k| k.path.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        anyhow!(
+            "no host key can decrypt host key envelope {key_path:?}: it was sealed to {:?}, \
+             but none of this host's keys ({key_list}) matches",
+            profile.host_pubkey.trim()
+        )
+    })?;
+    crate::mem::mark_dontdump(&raw);
+    let (epoch, key) = decode_host_envelope(&raw)?;
+    if epoch != expected_epoch {
+        return Err(anyhow!(
+            "host key envelope epoch mismatch (envelope {epoch}, index {expected_epoch})"
+        ));
+    }
+    Ok((epoch, key))
 }
 
-fn read_cache_names(dir: &Path) -> Result<Vec<String>> {
-    if !dir.exists() {
-        return Ok(Vec::new());
-    }
-    let mut names = Vec::new();
-    for entry in fs::read_dir(dir).with_context(|| format!("reading cache dir {dir:?}"))? {
-        let entry = entry?;
-        if let Ok(name) = entry.file_name().into_string() {
-            names.push(name);
-        }
-    }
-    Ok(names)
+fn is_dirty(previous: &BTreeMap<String, SyncedEntry>, path: &str, spec: &SyncedEntry) -> bool {
+    previous.get(path) != Some(spec) || !Path::new(path).exists()
 }
 
 fn load_host_identities(profile: &Profile) -> Vec<Box<dyn Identity + Send + Sync>> {
@@ -192,32 +223,6 @@ fn load_host_identities(profile: &Profile) -> Vec<Box<dyn Identity + Send + Sync
         }
     }
     all
-}
-
-fn decrypt_with_identities(
-    encrypted: &[u8],
-    identities: &[Box<dyn Identity + Send + Sync>],
-    profile: &Profile,
-    secret_id: &str,
-) -> Result<Zeroizing<Vec<u8>>> {
-    if let Ok(plain) = decrypt_age(encrypted, identities) {
-        return Ok(plain);
-    }
-    let key_list = if profile.host_keys.is_empty() {
-        "none configured".to_owned()
-    } else {
-        profile
-            .host_keys
-            .iter()
-            .map(|k| k.path.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    Err(anyhow!(
-        "no host key can decrypt secret {secret_id:?}: it was sealed to {:?}, \
-         but none of this host's keys ({key_list}) matches",
-        profile.host_pubkey.trim()
-    ))
 }
 
 fn load_state(path: &Path) -> BTreeMap<String, SyncedEntry> {

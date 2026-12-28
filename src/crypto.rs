@@ -16,7 +16,6 @@ use zeroize::Zeroizing;
 pub const PLUGIN_STAMP_PREFIX: &str = "plugin:";
 const ARMOR_HEADER: &str = "-----BEGIN AGE ENCRYPTED FILE-----";
 const BINARY_HEADER: &str = "age-encryption.org/v1";
-const HASH_HEX_LEN: usize = 64;
 
 /// Terminal/pinentry callbacks that cache secret answers for one CLI invocation.
 /// When `non_interactive` is true, any prompt fails immediately instead of
@@ -373,70 +372,6 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// Identifies a source ciphertext sealed to a given host recipient.
-pub fn hash_secret(content: &[u8], host_recipient: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(content);
-    hasher.update(host_recipient.trim().as_bytes());
-    hex::encode(hasher.finalize())
-}
-
-pub fn cache_entry_name(id: &str, content: &[u8], host_recipient: &str) -> String {
-    format!("{id}-{}", hash_secret(content, host_recipient))
-}
-
-/// Extracts `<id>` from a cache entry named `<id>-<64-char SHA-256 hex>`.
-pub fn parse_cache_entry_id(name: &str) -> Option<&str> {
-    if name.len() <= HASH_HEX_LEN + 1 {
-        return None;
-    }
-    let sep = name.len() - HASH_HEX_LEN - 1;
-    let bytes = name.as_bytes();
-    if !name.is_char_boundary(sep) || bytes[sep] != b'-' {
-        return None;
-    }
-    if bytes[sep + 1..].iter().all(u8::is_ascii_hexdigit) {
-        Some(&name[..sep])
-    } else {
-        None
-    }
-}
-
-pub fn is_cache_entry_for_id(name: &str, id: &str) -> bool {
-    parse_cache_entry_id(name) == Some(id)
-}
-
-/// Indexes cache filenames by secret ID in O(N) time.
-pub fn index_cache_entries(names: &[String]) -> HashMap<&str, Vec<&str>> {
-    let mut index: HashMap<&str, Vec<&str>> = HashMap::with_capacity(names.len());
-    for name in names {
-        if let Some(id) = parse_cache_entry_id(name) {
-            index.entry(id).or_default().push(name.as_str());
-        }
-    }
-    index
-}
-
-#[cfg(test)]
-pub fn find_cache_entry(names: &[String], id: &str) -> Result<String> {
-    let index = index_cache_entries(names);
-    lookup_cache_entry(&index, id).map(str::to_owned)
-}
-
-pub fn lookup_cache_entry<'a>(index: &HashMap<&str, Vec<&'a str>>, id: &str) -> Result<&'a str> {
-    match index.get(id).map(Vec::as_slice) {
-        Some([only]) => Ok(only),
-        None | Some([]) => bail!("no sealed entry for secret {id:?}"),
-        Some(many) => {
-            bail!(
-                "secret {id:?} has {} sealed entries ({}); seal removes the outdated ones",
-                many.len(),
-                many.join(", ")
-            );
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -449,26 +384,6 @@ mod tests {
         let ct = encrypt_age(plain, &[recip]).unwrap();
         let dec = decrypt_age(&ct, &[Box::new(id)]).unwrap();
         assert_eq!(&*dec, plain);
-    }
-
-    #[test]
-    fn hash_secret_trims_recipient_whitespace() {
-        let h1 = hash_secret(b"cipher", "age1pq1example");
-        let h2 = hash_secret(b"cipher", "age1pq1example\n");
-        assert_eq!(h1, h2);
-        assert_eq!(h1.len(), HASH_HEX_LEN);
-    }
-
-    #[test]
-    fn find_cache_entry_avoids_prefix_collision() {
-        let h1 = hash_secret(b"a", "k");
-        let h2 = hash_secret(b"b", "k");
-        let names = vec![format!("db-{h1}"), format!("db-backup-{h2}")];
-        assert_eq!(find_cache_entry(&names, "db").unwrap(), format!("db-{h1}"));
-        assert_eq!(
-            find_cache_entry(&names, "db-backup").unwrap(),
-            format!("db-backup-{h2}")
-        );
     }
 
     #[test]

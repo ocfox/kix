@@ -1,4 +1,3 @@
-mod check;
 mod config;
 mod crypto;
 mod edit;
@@ -38,6 +37,9 @@ enum Commands {
         /// Seal only the specified host(s) (repeatable)
         #[arg(long)]
         host: Vec<String>,
+        /// Bump host key epoch and re-encrypt host AEAD blobs (use after host key compromise)
+        #[arg(long)]
+        rekey: bool,
     },
     /// Inspect seal state without touching private keys or plaintext
     Status {
@@ -74,13 +76,7 @@ enum Commands {
         #[arg(long)]
         stdin: bool,
     },
-    /// Verify all declared secrets are sealed
-    Check {
-        /// Profile of the host to check
-        #[arg(short, long)]
-        profile: String,
-    },
-    /// Decrypt host secrets atomically onto noswap tmpfs (/run/credstore and materialized paths)
+    /// Decrypt host secrets atomically onto noswap,noexec tmpfs (/run/credstore and materialized paths)
     Sync {
         /// Profile of the host to sync
         #[arg(short, long)]
@@ -102,7 +98,8 @@ fn main() {
             manifest,
             old_identity,
             host,
-        } => seal::run_seal(&manifest, old_identity.as_deref(), &host, ni),
+            rekey,
+        } => seal::run_seal(&manifest, old_identity.as_deref(), &host, rekey, ni),
         Commands::Status {
             manifest,
             host,
@@ -130,7 +127,6 @@ fn main() {
             from_stdin: stdin,
             non_interactive: ni,
         }),
-        Commands::Check { profile } => check::run_check(&profile),
         Commands::Sync {
             profile,
             credstore_dir,

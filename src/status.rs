@@ -6,13 +6,15 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
 use crate::config::{Manifest, Profile};
-use crate::crypto::cache_entry_name;
+use crate::crypto::sha256_hex;
+use crate::v3::{HOST_KEY_NAME, HostIndex, INDEX_NAME, MASTER_KEY_NAME, secret_blob_name};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct StatusReport {
     cache: String,
     stamp_present: bool,
+    master_present: bool,
     hosts: BTreeMap<String, Vec<SecretStatus>>,
 }
 
@@ -45,10 +47,20 @@ pub fn run_status(manifest_path: &str, hosts: &[String], as_json: bool) -> Resul
     let stamp_present = Path::new(&manifest.cache)
         .join(crate::recipients::STAMP_NAME)
         .exists();
+    let master_present = Path::new(&manifest.cache).join(MASTER_KEY_NAME).exists();
     let mut report_hosts: BTreeMap<String, Vec<SecretStatus>> = BTreeMap::new();
 
     for p in profiles {
         let host_dir = Path::new(&manifest.cache).join(&p.host_name);
+        let index = HostIndex::load(&host_dir.join(INDEX_NAME))?;
+        let key_exists = host_dir.join(HOST_KEY_NAME).exists();
+        let pubkey_sha = sha256_hex(p.host_pubkey.trim().as_bytes());
+        let host_ready = master_present
+            && key_exists
+            && index
+                .as_ref()
+                .is_some_and(|i| i.host_pubkey_sha256 == pubkey_sha);
+
         let mut items = Vec::new();
         for (id, s) in &p.secrets {
             let src = s.seal_source();
@@ -58,8 +70,12 @@ pub fn run_status(manifest_path: &str, hosts: &[String], as_json: bool) -> Resul
                     return Err(e).with_context(|| format!("reading secret {id:?} ({src})"));
                 }
                 Ok(ct) => {
-                    let expected = host_dir.join(cache_entry_name(id, &ct, &p.host_pubkey));
-                    if expected.exists() {
+                    let blob_exists = host_dir.join(secret_blob_name(id)).exists();
+                    let src_matches = index
+                        .as_ref()
+                        .and_then(|i| i.secrets.get(id))
+                        .is_some_and(|e| e.src == sha256_hex(&ct));
+                    if host_ready && blob_exists && src_matches {
                         "sealed"
                     } else {
                         "needs_seal"
@@ -80,6 +96,7 @@ pub fn run_status(manifest_path: &str, hosts: &[String], as_json: bool) -> Resul
         let report = StatusReport {
             cache: manifest.cache,
             stamp_present,
+            master_present,
             hosts: report_hosts,
         };
         println!(
@@ -88,9 +105,10 @@ pub fn run_status(manifest_path: &str, hosts: &[String], as_json: bool) -> Resul
         );
     } else {
         println!(
-            "cache: {} (stamp: {})",
+            "cache: {} (stamp: {}, master: {})",
             manifest.cache,
-            if stamp_present { "present" } else { "missing" }
+            if stamp_present { "present" } else { "missing" },
+            if master_present { "present" } else { "missing" }
         );
         for (host, items) in &report_hosts {
             println!("host: {host}");
