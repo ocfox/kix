@@ -497,8 +497,7 @@ in
         unitConfig = {
           DefaultDependencies = "no";
           RequiresMountsFor =
-            lib.optional hasCredentialSecrets cfg.credstoreDir
-            ++ lib.optional hasMaterialized cfg.filesDir;
+            lib.optional hasCredentialSecrets cfg.credstoreDir ++ lib.optional hasMaterialized cfg.filesDir;
         };
         restartTriggers = [ profileFile ];
         path = cfg.plugins;
