@@ -1,5 +1,5 @@
 use std::fs::{self, Permissions};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -7,11 +7,11 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use rustix::fs::statfs;
 use tempfile::{Builder, NamedTempFile};
-use zeroize::Zeroizing;
 
 use crate::config::Manifest;
 use crate::crypto::{
-    KixCallbacks, decrypt_age, encrypt_age, parse_recipient, parse_single_identity_file, sha256_hex,
+    KixCallbacks, decrypt_age, encrypt_age, parse_recipient, parse_single_identity_file,
+    read_to_end_zeroized, sha256_hex,
 };
 
 const TMPFS_MAGIC: i64 = 0x0102_1994;
@@ -57,9 +57,7 @@ pub fn run_edit(opts: EditOptions<'_>) -> Result<()> {
 
     // Explicit --stdin bypasses the editor and temp file completely.
     if opts.from_stdin {
-        let mut plain = Zeroizing::new(Vec::new());
-        io::stdin()
-            .read_to_end(&mut plain)
+        let plain = read_to_end_zeroized(io::stdin().lock(), 4096)
             .context("reading secret plaintext from stdin")?;
         if plain.is_empty() {
             bail!("refusing to write empty secret from stdin");
@@ -116,7 +114,11 @@ pub fn run_edit(opts: EditOptions<'_>) -> Result<()> {
         bail!("editor {editor:?} exited with status {status}");
     }
 
-    let edited = Zeroizing::new(fs::read(&tmp_path).context("reading edited plaintext")?);
+    let edited = {
+        let f = fs::File::open(&tmp_path).context("opening edited plaintext")?;
+        let cap = f.metadata().map(|m| m.len() as usize).unwrap_or(4096);
+        read_to_end_zeroized(f, cap).context("reading edited plaintext")?
+    };
     drop(tmp);
 
     if !existing && edited.is_empty() {

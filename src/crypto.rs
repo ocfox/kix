@@ -135,9 +135,37 @@ impl LoadedIdentity {
     }
 }
 
+fn is_armored(data: &[u8]) -> bool {
+    let trimmed = data.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(data);
+    trimmed.starts_with(ARMOR_HEADER.as_bytes())
+}
+
 fn is_age_encrypted(data: &[u8]) -> bool {
     let trimmed = data.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(data);
     trimmed.starts_with(ARMOR_HEADER.as_bytes()) || trimmed.starts_with(BINARY_HEADER.as_bytes())
+}
+
+/// Reads all bytes from `reader` into a `Zeroizing<Vec<u8>>` without leaving
+/// unzeroized plaintext behind in abandoned allocations when the buffer grows.
+pub fn read_to_end_zeroized(
+    mut reader: impl Read,
+    initial_cap: usize,
+) -> std::io::Result<Zeroizing<Vec<u8>>> {
+    let mut out = Zeroizing::new(Vec::with_capacity(initial_cap.max(256)));
+    let mut chunk = Zeroizing::new([0u8; 8192]);
+    loop {
+        let n = reader.read(&mut *chunk)?;
+        if n == 0 {
+            return Ok(out);
+        }
+        if out.len() + n > out.capacity() {
+            let new_cap = (out.capacity() * 2).max(out.len() + n);
+            let mut next = Zeroizing::new(Vec::with_capacity(new_cap));
+            next.extend_from_slice(&out);
+            out = next; // previous allocation is zeroized on drop
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
 }
 
 pub fn parse_single_identity_file(path: &str, callbacks: KixCallbacks) -> Result<LoadedIdentity> {
@@ -223,9 +251,7 @@ fn parse_encrypted_identity_file(
     let mut stream = decryptor
         .decrypt(std::iter::once(&scrypt_id as &dyn Identity))
         .map_err(|_| anyhow!("incorrect passphrase for {name:?}"))?;
-    let mut plain = Zeroizing::new(Vec::new());
-    stream
-        .read_to_end(&mut plain)
+    let plain = read_to_end_zeroized(&mut stream, data.len())
         .with_context(|| format!("reading decrypted identity file {name:?}"))?;
     parse_identities_bytes(&plain, name, callbacks, false)
 }
@@ -312,11 +338,11 @@ pub fn encrypt_age(plaintext: &[u8], recipients: &[Box<dyn Recipient + Send>]) -
     Ok(out)
 }
 
-pub fn decrypt_age(
-    ciphertext: &[u8],
+fn decrypt_reader<R: std::io::BufRead>(
+    reader: R,
     identities: &[Box<dyn Identity + Send + Sync>],
+    initial_cap: usize,
 ) -> Result<Zeroizing<Vec<u8>>> {
-    let reader = ArmoredReader::new(ciphertext);
     let decryptor =
         Decryptor::new_buffered(reader).map_err(|e| anyhow!("reading age ciphertext: {e}"))?;
     let refs: Vec<&dyn Identity> = identities
@@ -326,11 +352,18 @@ pub fn decrypt_age(
     let mut stream = decryptor
         .decrypt(refs.into_iter())
         .map_err(|e| anyhow!("decrypting: {e}"))?;
-    let mut plain = Zeroizing::new(Vec::new());
-    stream
-        .read_to_end(&mut plain)
-        .context("reading decrypted plaintext")?;
-    Ok(plain)
+    read_to_end_zeroized(&mut stream, initial_cap).context("reading decrypted plaintext")
+}
+
+pub fn decrypt_age(
+    ciphertext: &[u8],
+    identities: &[Box<dyn Identity + Send + Sync>],
+) -> Result<Zeroizing<Vec<u8>>> {
+    if is_armored(ciphertext) {
+        decrypt_reader(ArmoredReader::new(ciphertext), identities, ciphertext.len())
+    } else {
+        decrypt_reader(ciphertext, identities, ciphertext.len())
+    }
 }
 
 pub fn sha256_hex(data: &[u8]) -> String {
