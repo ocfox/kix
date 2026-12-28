@@ -29,6 +29,7 @@ in
           secrets = {
             test.file = secretFile;
             mat.file = materializedSecretFile;
+            mat_only.file = materializedSecretFile;
           };
         }
       );
@@ -122,6 +123,15 @@ in
           owner = "kixtest";
           mode = "0400";
         };
+
+        # Materialize-only secret (not referenced by any kixCredentials):
+        # must appear in filesDir only, never duplicated into credstoreDir.
+        kix.secrets.mat_only = {
+          file = materializedSecretFile;
+          materialize = true;
+          owner = "kixtest";
+          mode = "0400";
+        };
       };
     };
 
@@ -129,11 +139,12 @@ in
     machine.wait_for_unit("kix.service")
     machine.wait_for_unit("multi-user.target")
 
-    # Gen 1: credential consumer works, credstore is 0700 noswap tmpfs, no filesDir yet.
+    # Gen 1: credential consumer works, credstore is 0700 noswap,noexec tmpfs, no filesDir yet.
     machine.succeed("systemctl is-active kix-cred-consumer.service")
     cred_mount = machine.succeed("grep ' /run/credstore ' /proc/self/mountinfo")
     assert " - tmpfs " in cred_mount, f"expected tmpfs mount, got: {cred_mount}"
     assert "noswap" in cred_mount, f"expected noswap option, got: {cred_mount}"
+    assert "noexec" in cred_mount, f"expected noexec option, got: {cred_mount}"
     assert machine.succeed("stat -c %U:%G:%a /run/credstore").strip() == "root:root:700"
     assert machine.succeed("stat -c %U:%G:%a /run/credstore/test").strip() == "root:root:400"
     machine.succeed("test ! -e /run/kix-files/mat")
@@ -141,7 +152,8 @@ in
     # Non-root user cannot read /run/credstore/test.
     machine.fail("su -s /bin/sh kixtest -c 'cat /run/credstore/test'")
 
-    # Live switch to Gen 2: adds non-root materialized secret + second credential consumer.
+    # Live switch to Gen 2: adds non-root materialized secret + second credential consumer
+    # + materialize-only secret. Unchanged `test` must be skipped incrementally.
     gen1 = machine.succeed("readlink -f /run/current-system").strip()
     machine.succeed("/run/current-system/specialisation/with-mat/bin/switch-to-configuration switch")
 
@@ -152,10 +164,18 @@ in
     files_mount = machine.succeed("grep ' /run/kix-files ' /proc/self/mountinfo")
     assert " - tmpfs " in files_mount, f"expected tmpfs mount, got: {files_mount}"
     assert "noswap" in files_mount, f"expected noswap option, got: {files_mount}"
+    assert "noexec" in files_mount, f"expected noexec option, got: {files_mount}"
     assert machine.succeed("stat -c %U:%G:%a /run/kix-files").strip() == "root:root:751"
     assert machine.succeed("stat -c %U:%G:%a /run/kix-files/mat").strip() == "kixtest:kixtest:400"
     assert machine.succeed("cat /run/kix-files/mat") == "${materializedPayload}"
     assert machine.succeed("stat -c %U:%G:%a /run/credstore/mat").strip() == "root:root:400"
+
+    assert machine.succeed("stat -c %U:%G:%a /run/kix-files/mat_only").strip() == "kixtest:kixtest:400"
+    assert machine.succeed("cat /run/kix-files/mat_only") == "${materializedPayload}"
+    machine.succeed("test ! -e /run/credstore/mat_only")
+
+    kix_log = machine.succeed("journalctl -u kix.service --no-pager")
+    assert "(1 unchanged)" in kix_log, f"expected incremental skip in kix log, got:\n{kix_log}"
 
     # Live switch back to Gen 1: stale secrets removed cleanly, test stays readable.
     # Use `test` to skip grub-install on the VM's virtual root disk.
@@ -163,6 +183,7 @@ in
     machine.succeed("systemctl is-active kix-cred-consumer.service")
     machine.succeed("test ! -e /run/credstore/mat")
     machine.succeed("test ! -e /run/kix-files/mat")
+    machine.succeed("test ! -e /run/kix-files/mat_only")
     assert machine.succeed("stat -c %U:%G:%a /run/credstore/test").strip() == "root:root:400"
   '';
 }
