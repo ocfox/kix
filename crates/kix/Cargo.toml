@@ -1,0 +1,22 @@
+[package]
+name = "kix"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Secret manager for NixOS built on post-quantum age and systemd credentials"
+
+[lints]
+workspace = true
+
+[dependencies]
+age = { version = "0.13.0", default-features = false, features = ["armor", "cli-common", "plugin"] }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+kix-format = { path = "../kix-format" }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+zeroize = "1"

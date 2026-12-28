@@ -1,0 +1,22 @@
+[package]
+name = "kix-sync"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Host sync binary for kix"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+plugins = ["age/plugin"]
+
+[dependencies]
+age = { version = "0.13.0", default-features = false }
+getrandom = "0.4"
+kix-format = { path = "../kix-format" }
+libc = "0.2"
+zeroize = "1"

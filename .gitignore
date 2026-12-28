@@ -1,0 +1,6 @@
+/target
+/kix
+/test.age
+*.test
+*.out
+/result
