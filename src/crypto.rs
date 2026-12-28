@@ -384,28 +384,53 @@ pub fn cache_entry_name(id: &str, content: &[u8], host_recipient: &str) -> Strin
     format!("{id}-{}", hash_secret(content, host_recipient))
 }
 
-pub fn is_cache_entry_for_id(name: &str, id: &str) -> bool {
-    let Some(rest) = name.strip_prefix(id).and_then(|s| s.strip_prefix('-')) else {
-        return false;
-    };
-    rest.len() == HASH_HEX_LEN && rest.bytes().all(|b| b.is_ascii_hexdigit())
+/// Extracts `<id>` from a cache entry named `<id>-<64-char SHA-256 hex>`.
+pub fn parse_cache_entry_id(name: &str) -> Option<&str> {
+    if name.len() <= HASH_HEX_LEN + 1 {
+        return None;
+    }
+    let sep = name.len() - HASH_HEX_LEN - 1;
+    let bytes = name.as_bytes();
+    if !name.is_char_boundary(sep) || bytes[sep] != b'-' {
+        return None;
+    }
+    if bytes[sep + 1..].iter().all(u8::is_ascii_hexdigit) {
+        Some(&name[..sep])
+    } else {
+        None
+    }
 }
 
-pub fn find_cache_entry(names: &[String], id: &str) -> Result<String> {
-    let found: Vec<&String> = names
-        .iter()
-        .filter(|name| is_cache_entry_for_id(name, id))
-        .collect();
+pub fn is_cache_entry_for_id(name: &str, id: &str) -> bool {
+    parse_cache_entry_id(name) == Some(id)
+}
 
-    match found.as_slice() {
-        [only] => Ok((*only).clone()),
-        [] => bail!("no sealed entry for secret {id:?}"),
-        many => {
-            let list: Vec<&str> = many.iter().map(|s| s.as_str()).collect();
+/// Indexes cache filenames by secret ID in O(N) time.
+pub fn index_cache_entries(names: &[String]) -> HashMap<&str, Vec<&str>> {
+    let mut index: HashMap<&str, Vec<&str>> = HashMap::with_capacity(names.len());
+    for name in names {
+        if let Some(id) = parse_cache_entry_id(name) {
+            index.entry(id).or_default().push(name.as_str());
+        }
+    }
+    index
+}
+
+#[cfg(test)]
+pub fn find_cache_entry(names: &[String], id: &str) -> Result<String> {
+    let index = index_cache_entries(names);
+    lookup_cache_entry(&index, id).map(str::to_owned)
+}
+
+pub fn lookup_cache_entry<'a>(index: &HashMap<&str, Vec<&'a str>>, id: &str) -> Result<&'a str> {
+    match index.get(id).map(Vec::as_slice) {
+        Some([only]) => Ok(only),
+        None | Some([]) => bail!("no sealed entry for secret {id:?}"),
+        Some(many) => {
             bail!(
                 "secret {id:?} has {} sealed entries ({}); seal removes the outdated ones",
                 many.len(),
-                list.join(", ")
+                many.join(", ")
             );
         }
     }

@@ -10,8 +10,10 @@ use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
 use crate::config::Profile;
-use crate::crypto::{decrypt_age, find_cache_entry, parse_host_key_identities};
-use crate::materialize::write_secret_file;
+use crate::crypto::{
+    decrypt_age, index_cache_entries, lookup_cache_entry, parse_host_key_identities,
+};
+use crate::materialize::{IdCache, write_secret_file};
 
 /// Decrypts all sealed secrets for this host onto the declaratively mounted
 /// `noswap` tmpfs (`/run/credstore/<id>` for `LoadCredential=` and explicit
@@ -25,18 +27,20 @@ pub fn run_sync(profile_path: &str, credstore_dir: &str, state_file: &str) -> Re
         .with_context(|| format!("chmod {cred_dir:?}"))?;
 
     let cache_names = read_cache_names(Path::new(&profile.cache_in_store))?;
+    let cache_index = index_cache_entries(&cache_names);
     let host_identities = if profile.secrets.is_empty() {
         Vec::new()
     } else {
         load_host_identities(&profile)
     };
 
+    let mut ids = IdCache::default();
     let mut managed = BTreeSet::new();
     let mut synced_creds = 0usize;
     let mut synced_files = 0usize;
 
     for (id, secret) in &profile.secrets {
-        let entry = find_cache_entry(&cache_names, id).with_context(|| {
+        let entry = lookup_cache_entry(&cache_index, id).with_context(|| {
             format!(
                 "{id:?} was not sealed for host {:?}, or the build is older than the cache",
                 profile.host_name
@@ -51,7 +55,7 @@ pub fn run_sync(profile_path: &str, credstore_dir: &str, state_file: &str) -> Re
         let cred_dest_str = cred_dest
             .to_str()
             .ok_or_else(|| anyhow!("non-UTF-8 credential path {cred_dest:?}"))?;
-        write_secret_file(cred_dest_str, &plaintext, "0400", "root", "root")?;
+        write_secret_file(cred_dest_str, &plaintext, "0400", "root", "root", &mut ids)?;
         managed.insert(cred_dest_str.to_owned());
         synced_creds += 1;
 
@@ -65,6 +69,7 @@ pub fn run_sync(profile_path: &str, credstore_dir: &str, state_file: &str) -> Re
                 &secret.mode,
                 &secret.owner,
                 &secret.group,
+                &mut ids,
             )?;
             managed.insert(secret.path.clone());
             synced_files += 1;
