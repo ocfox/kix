@@ -1,4 +1,4 @@
-//! Zero-`tempfile` atomic file writer with cached NSS lookups.
+//! Atomic file writer with cached NSS lookups.
 
 use std::collections::HashMap;
 use std::ffi::CString;

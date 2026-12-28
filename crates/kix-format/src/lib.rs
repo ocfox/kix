@@ -1,8 +1,6 @@
-//! Minimal `kix` v3 wire format:
-//! - `KIXK` host key envelope (software PQ): `KIXK | epoch(4 LE) | xwing_ct(1120) | nonce(24) | XChaCha20-Poly1305(k_host[32]) | tag(16)`
-//! - `KIX3` secret blob: `KIX3 | epoch(4 LE) | nonce(24) | XChaCha20-Poly1305(pt) | tag(16)`
-//!
-//! Zero dependencies on `age`, `hpke`, `serde`, `clap`, `anyhow`, or `tempfile`.
+//! Binary cache format for `kix`:
+//! - Host key envelope (`.key.kix`): `KIXK | epoch(4 LE) | xwing_ct(1120) | nonce(24) | XChaCha20-Poly1305(k_host[32]) | tag(16)`
+//! - Secret blob (`<id>.kix`): `KIXB | epoch(4 LE) | nonce(24) | XChaCha20-Poly1305(plaintext) | tag(16)`
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
@@ -16,8 +14,8 @@ use x_wing::{
 };
 use zeroize::Zeroizing;
 
-pub const FORMAT_VERSION: u32 = 3;
-pub const BLOB_MAGIC: &[u8; 4] = b"KIX3";
+pub const FORMAT_VERSION: u32 = 1;
+pub const BLOB_MAGIC: &[u8; 4] = b"KIXB";
 pub const ENV_MAGIC: &[u8; 4] = b"KIXK";
 
 pub const KEY_LEN: usize = 32;
@@ -65,7 +63,7 @@ pub fn derive_host_key(
     epoch: u32,
 ) -> Zeroizing<[u8; KEY_LEN]> {
     let mut info = Vec::with_capacity(16 + host.len() + 4);
-    info.extend_from_slice(b"kix-v3-host\0");
+    info.extend_from_slice(b"kix/host\0");
     info.extend_from_slice(host.as_bytes());
     info.push(0);
     info.extend_from_slice(&epoch.to_le_bytes());
@@ -74,7 +72,7 @@ pub fn derive_host_key(
 
 pub fn derive_commit_key(repo_key: &[u8; KEY_LEN], host: &str) -> Zeroizing<[u8; KEY_LEN]> {
     let mut info = Vec::with_capacity(16 + host.len());
-    info.extend_from_slice(b"kix-v3-commit\0");
+    info.extend_from_slice(b"kix/commit\0");
     info.extend_from_slice(host.as_bytes());
     hkdf_derive(repo_key, &info)
 }
@@ -86,7 +84,7 @@ fn derive_secret_key(
     epoch: u32,
 ) -> Zeroizing<[u8; KEY_LEN]> {
     let mut info = Vec::with_capacity(20 + host.len() + secret_id.len() + 4);
-    info.extend_from_slice(b"kix-v3-secret\0");
+    info.extend_from_slice(b"kix/secret\0");
     info.extend_from_slice(host.as_bytes());
     info.push(0);
     info.extend_from_slice(secret_id.as_bytes());
@@ -97,7 +95,7 @@ fn derive_secret_key(
 
 fn derive_env_key(shared_secret: &[u8], host: &str, epoch: u32) -> Zeroizing<[u8; KEY_LEN]> {
     let mut info = Vec::with_capacity(20 + host.len() + 4);
-    info.extend_from_slice(b"kix-v3-host-env\0");
+    info.extend_from_slice(b"kix/host-env\0");
     info.extend_from_slice(host.as_bytes());
     info.push(0);
     info.extend_from_slice(&epoch.to_le_bytes());
@@ -106,7 +104,7 @@ fn derive_env_key(shared_secret: &[u8], host: &str, epoch: u32) -> Zeroizing<[u8
 
 fn build_blob_aad(host: &str, secret_id: &str, epoch: u32) -> Vec<u8> {
     let mut aad = Vec::with_capacity(12 + host.len() + secret_id.len() + 4);
-    aad.extend_from_slice(b"kix-v3\0");
+    aad.extend_from_slice(b"kix/blob\0");
     aad.extend_from_slice(host.as_bytes());
     aad.push(0);
     aad.extend_from_slice(secret_id.as_bytes());
@@ -117,7 +115,7 @@ fn build_blob_aad(host: &str, secret_id: &str, epoch: u32) -> Vec<u8> {
 
 fn build_env_aad(host: &str, epoch: u32) -> Vec<u8> {
     let mut aad = Vec::with_capacity(16 + host.len() + 4);
-    aad.extend_from_slice(b"kix-v3-env\0");
+    aad.extend_from_slice(b"kix/env\0");
     aad.extend_from_slice(host.as_bytes());
     aad.push(0);
     aad.extend_from_slice(&epoch.to_le_bytes());
@@ -134,7 +132,7 @@ pub fn compute_digest(
 ) -> String {
     let mut mac = <HmacSha256 as HmacKeyInit>::new_from_slice(commit_key)
         .expect("HMAC-SHA256 accepts 32-byte key");
-    mac.update(b"kix-v3-digest\0");
+    mac.update(b"kix/digest\0");
     mac.update(host.as_bytes());
     mac.update(b"\0");
     mac.update(secret_id.as_bytes());
@@ -251,7 +249,7 @@ pub fn parse_pq_identity_file_bytes(
     Ok(out)
 }
 
-/// Seals `host_key` into a 1200-byte binary `KIXK` X-Wing envelope (zero `age`/`hpke` overhead).
+/// Seals `host_key` into a 1200-byte X-Wing envelope.
 pub fn encapsulate_host_key(
     recipient: &EncapsulationKey,
     host: &str,
@@ -286,7 +284,7 @@ pub fn encapsulate_host_key(
     Ok(out)
 }
 
-/// Unseals a 1200-byte binary `KIXK` X-Wing envelope directly with `x-wing`.
+/// Unseals a 1200-byte X-Wing host key envelope.
 pub fn decapsulate_host_key(
     identities: &[DecapsulationKeyRejectNonContrib],
     host: &str,
@@ -364,7 +362,7 @@ pub fn encrypt_blob(
                 aad: &aad,
             },
         )
-        .map_err(|_| format!("encrypting v3 blob for {secret_id:?}"))?;
+        .map_err(|_| format!("encrypting blob for {secret_id:?}"))?;
 
     let mut out = Vec::with_capacity(BLOB_HEADER_LEN + ct.len());
     out.extend_from_slice(BLOB_MAGIC);
@@ -383,17 +381,17 @@ pub fn decrypt_blob(
 ) -> Result<Zeroizing<Vec<u8>>, String> {
     if blob.len() < BLOB_HEADER_LEN + TAG_LEN {
         return Err(format!(
-            "truncated v3 blob for {secret_id:?} ({} bytes)",
+            "truncated blob for {secret_id:?} ({} bytes)",
             blob.len()
         ));
     }
     if &blob[..4] != BLOB_MAGIC {
-        return Err(format!("invalid v3 blob magic for {secret_id:?}"));
+        return Err(format!("invalid blob magic for {secret_id:?}"));
     }
     let epoch = u32::from_le_bytes(blob[4..8].try_into().expect("4-byte epoch"));
     if epoch != expected_epoch {
         return Err(format!(
-            "v3 blob epoch mismatch for {secret_id:?} (got {epoch}, expected {expected_epoch})"
+            "blob epoch mismatch for {secret_id:?} (got {epoch}, expected {expected_epoch})"
         ));
     }
     let nonce_bytes: [u8; NONCE_LEN] = blob[8..BLOB_HEADER_LEN].try_into().expect("24-byte nonce");

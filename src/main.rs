@@ -1,10 +1,10 @@
 mod config;
 mod crypto;
 mod edit;
+mod index;
 mod recipients;
 mod seal;
 mod status;
-mod v3;
 
 use std::path::PathBuf;
 

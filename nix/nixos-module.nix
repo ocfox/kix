@@ -18,7 +18,7 @@ let
   cfg = config.kix;
   users = config.users.users;
 
-  # Read the public v3 index once (O(1) lookup for digests and pure-Nix seal verification).
+  # Read the cache index once for digests and seal checks.
   cacheIndexPath = "${cfg.internal.cacheInStore}/.index.json";
   cacheIndex =
     if cfg.internal.cacheRoot != null && builtins.pathExists cacheIndexPath then
@@ -431,7 +431,7 @@ in
       hostPubkeySha = builtins.hashString "sha256" (lib.trim cfg.hostPubkey);
       cacheReady =
         cacheIndex != null
-        && (cacheIndex.version or null) == 3
+        && (cacheIndex.version or null) == 1
         && (cacheIndex.hostPubkeySha256 or "") == hostPubkeySha;
 
       sealAssertionsFor =
@@ -472,7 +472,7 @@ in
         ++ lib.optional hasAnySecrets {
           assertion = cacheReady;
           message = ''
-            kix: v3 sealed cache is missing, outdated, or sealed for a different hostPubkey for "${config.networking.hostName}".
+            kix: sealed cache is missing, outdated, or sealed for a different hostPubkey for "${config.networking.hostName}".
             Run: nix run .#kix-seal -- --host ${config.networking.hostName}
           '';
         }
@@ -491,8 +491,7 @@ in
           '';
         }) (lib.attrNames duplicateFileNames);
 
-      # Pure-Nix seal verification runs directly in `assertions` above via
-      # `builtins.hashFile "sha256"` (zero check derivation, zero adminProfile build).
+      # Seal verification runs directly in `assertions` via `builtins.hashFile "sha256"`.
 
       # Declarative noswap tmpfs mounts (Linux >= 6.4):
       # - credstoreDir (0700 root:root) backs native `LoadCredential=` consumers.

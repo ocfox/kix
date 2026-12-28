@@ -78,7 +78,7 @@ runCommand "kix-rotate-plugin-identity"
     }
     EOF
 
-    echo "--- first seal records the identity and creates v3 single-KEM cache"
+    echo "--- first seal records the identity and writes cache"
     manifest idA.txt
     kix seal --manifest manifest.json
     grep -q '^identity plugin:kixtest:' cache/.recipients

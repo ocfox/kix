@@ -11,12 +11,12 @@ use crate::config::{Manifest, Profile};
 use crate::crypto::{
     KixCallbacks, decrypt_age, encrypt_age, parse_recipient, parse_single_identity_file, sha256_hex,
 };
-use crate::recipients::{load_or_init_repo_key, refresh_recipients, report_foreign};
-use crate::v3::{
+use crate::index::{
     FORMAT_VERSION, HostIndex, INDEX_NAME, IndexEntry, KEY_LEN, MASTER_KEY_NAME, compute_digest,
     derive_commit_key, derive_host_key, encapsulate_host_key, encode_age_envelope, encrypt_blob,
     host_key_name, parse_pq_recipient, secret_blob_name,
 };
+use crate::recipients::{load_or_init_repo_key, refresh_recipients, report_foreign};
 
 pub fn run_seal(
     manifest_path: &str,
@@ -548,7 +548,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let old = dir.path().join("old.kix");
         let keep_blob = dir.path().join("db.kix");
-        let keep_key = dir.path().join(crate::v3::PQ_HOST_KEY_NAME);
+        let keep_key = dir.path().join(crate::index::PQ_HOST_KEY_NAME);
         let keep_idx = dir.path().join(INDEX_NAME);
 
         fs::write(&old, b"old").unwrap();
@@ -556,7 +556,7 @@ mod tests {
         fs::write(&keep_key, b"key").unwrap();
         fs::write(&keep_idx, b"{}").unwrap();
 
-        let keep: BTreeSet<String> = ["db.kix", crate::v3::PQ_HOST_KEY_NAME, INDEX_NAME]
+        let keep: BTreeSet<String> = ["db.kix", crate::index::PQ_HOST_KEY_NAME, INDEX_NAME]
             .into_iter()
             .map(str::to_owned)
             .collect();

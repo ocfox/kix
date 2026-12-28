@@ -7,7 +7,7 @@ use serde::Serialize;
 
 use crate::config::{Manifest, Profile};
 use crate::crypto::sha256_hex;
-use crate::v3::{HostIndex, INDEX_NAME, MASTER_KEY_NAME, host_key_name, secret_blob_name};
+use crate::index::{HostIndex, INDEX_NAME, MASTER_KEY_NAME, host_key_name, secret_blob_name};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]

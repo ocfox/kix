@@ -7,7 +7,7 @@
 
 rustPlatform.buildRustPackage {
   pname = if withPlugins then "kix-sync-plugins" else "kix-sync";
-  version = "3.0.0";
+  version = "0.1.0";
 
   src = lib.fileset.toSource {
     root = ../.;
@@ -40,7 +40,7 @@ rustPlatform.buildRustPackage {
   ];
 
   meta = {
-    description = "Minimal host runtime for kix v3 secrets";
+    description = "Host sync binary for kix";
     homepage = "https://github.com/ocfox/kix";
     license = lib.licenses.mit;
     mainProgram = "kix-sync";

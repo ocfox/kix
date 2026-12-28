@@ -11,7 +11,7 @@ use crate::crypto::{
     KixCallbacks, LoadedIdentity, decrypt_age, encrypt_age, parse_recipient,
     parse_single_identity_file,
 };
-use crate::v3::{KEY_LEN, MASTER_KEY_NAME, generate_random_key};
+use crate::index::{KEY_LEN, MASTER_KEY_NAME, generate_random_key};
 
 pub const STAMP_NAME: &str = ".recipients";
 

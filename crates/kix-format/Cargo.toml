@@ -1,10 +1,10 @@
 [package]
 name = "kix-format"
-version = "3.0.0"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
-description = "Minimal v3 KIX3/KIXK single-KEM dual-layer AEAD format"
+description = "Cache format and crypto helpers for kix"
 
 [dependencies]
 bech32 = "0.12"

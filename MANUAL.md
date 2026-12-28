@@ -66,22 +66,21 @@ Wire `kix` into your `flake-parts` flake and import `config.flake.kix.nixosModul
 
 ## Architecture
 
-1. **Source secrets** (`flake.kix.secretsDir`, committed): standard `.age` files encrypted to your admin identity plus `flake.kix.extraRecipients`.
-2. **Sealed cache v3** (`flake.kix.cache`, committed, no v2 compatibility):
-   - `.master.age`: wraps a 32-byte repo key `K_repo` to `identity + extraRecipients`.
-   - `<host>/.key.kix`: 1200-byte binary `KIXK` X-Wing envelope for software PQ hosts (zero `age`/`hpke` at host runtime), or `<host>/.key.age` for plugin/`age1tagpq1` hosts.
-   - `<host>/<id>.kix`: `KIX3 | epoch(4) | nonce(24) | XChaCha20-Poly1305(pt, k_i, AAD) | tag(16)` — **48 B overhead** instead of ~1.5 KB PQ headers.
-   - `<host>/.index.json`: public `{ version, epoch, hostPubkeySha256, secrets: { <id>: { src, digest } } }` where `src = sha256(source_ct)` and `digest = HMAC-SHA256(k_commit, host || id || pt)`.
-3. **Zero-derivation build gate**: Nix `assertions` verify `.index.json` and every secret's `src` directly via `builtins.hashFile "sha256"` — no `kix-seal-check` derivation and no `adminProfile` built on hosts.
-4. **Minimal host runtime (`kix-sync`)**:
-   - Default software PQ hosts run `kix-sync` (separate Cargo workspace binary, ~617 KB stripped, zero `age`/`hpke`/`p256`/`fluent`/`i18n-embed`/`clap`/`serde`/`serde_json`/`tempfile`), reading a tab-separated profile and state file (`/run/kix/synced`).
-   - Hosts with `kix.plugins != []` automatically switch to `kix-sync-plugins` (`--features plugins`).
-   - `kix.service` (`oneshot`, `RemainAfterExit=true`) locks process memory (`PR_SET_DUMPABLE=0`, best-effort `mlockall`, `MADV_DONTDUMP`), decrypts the host key envelope at most once per sync (0 times if nothing changed), decrypts only dirty `.kix` blobs in memory, and atomically writes them onto declaratively mounted `noswap,noexec` tmpfs:
+1. **Source secrets** (`flake.kix.secretsDir`, committed): `.age` files encrypted to your admin identity plus `flake.kix.extraRecipients`.
+2. **Sealed cache** (`flake.kix.cache`, committed):
+   - `.master.age`: wraps a 32-byte repo key to `identity + extraRecipients`.
+   - `<host>/.key.kix`: 1200-byte X-Wing envelope for PQ hosts, or `<host>/.key.age` for plugin/`age1tagpq1` hosts.
+   - `<host>/<id>.kix`: `KIXB | epoch(4) | nonce(24) | XChaCha20-Poly1305(pt, k_i, AAD) | tag(16)` (48 B overhead).
+   - `<host>/.index.json`: `{ version, epoch, hostPubkeySha256, secrets: { <id>: { src, digest } } }` where `src = sha256(source_ct)` and `digest = HMAC-SHA256(k_commit, host || id || pt)`.
+3. **Build check**: Nix `assertions` check `.index.json` and each secret's `src` via `builtins.hashFile "sha256"`.
+4. **Runtime (`kix-sync`)**:
+   - PQ hosts run `kix-sync`, reading a tab-separated profile and state file (`/run/kix/synced`). Hosts with `kix.plugins != []` switch to `kix-sync-plugins`.
+   - `kix.service` (`oneshot`, `RemainAfterExit=true`) disables dumps and locks memory on a best-effort basis (`PR_SET_DUMPABLE=0`, `mlockall`, `MADV_DONTDUMP`), unlocks the host key envelope at most once per run (0 times if unchanged), decrypts only modified `.kix` files, and writes them atomically onto `noswap,noexec` tmpfs:
      - `kix.credstoreDir` (`/run/credstore`, `0700 root:root`) only for secrets referenced by `kixCredentials`.
-     - `kix.filesDir` (`/run/kix-files`, `0751 root:root`, mounted only when any secret sets `materialize = true`) for filesystem-path or non-root user consumers.
-   - Tracks `{ digest, mode, owner, group }` per output path in `/run/kix/synced` so `switch` skips unchanged secrets and deletes removed ones cleanly.
-   - Rotating `flake.kix.identity` or changing `extraRecipients` re-wraps `.master.age` and source `.age` files while keeping `K_repo`, host `.kix` blobs, and public `digest` values stable (**zero spurious service restarts**).
-   - No resident daemon or `AF_UNIX` sockets; exits immediately after syncing.
+     - `kix.filesDir` (`/run/kix-files`, `0751 root:root`, mounted only when any secret sets `materialize = true`).
+   - Tracks `{ digest, mode, owner, group }` per output path in `/run/kix/synced` so `switch` skips unchanged secrets and removes deleted ones.
+   - Rotating `flake.kix.identity` or changing `extraRecipients` re-wraps `.master.age` and source `.age` files while keeping the repo key, host `.kix` blobs, and `digest` values unchanged.
+   - No resident daemon or `AF_UNIX` sockets; exits after syncing.
 
 ## Keys & Plugins
 

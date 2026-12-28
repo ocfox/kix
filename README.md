@@ -2,9 +2,9 @@
 
 > Secret manager for NixOS, built on `age` (PQ native keys, optional plugin support) and systemd credentials.
 
-Secrets live in your repository as `.age` files encrypted to **you**. `seal` derives a per-host key from a wrapped repo key (`cache/.master.age`), seals **once** to each host's key (`cache/<host>/.key.age`), and encrypts each secret with `XChaCha20-Poly1305` (`cache/<host>/<id>.kix`, 48 B overhead) alongside a public `.index.json`. At boot and on `switch`, `kix.service` runs a single KEM decapsulation, incrementally decrypts changed secrets onto declaratively mounted `noswap,noexec` tmpfs (`/run/credstore/<id>` for `LoadCredential=`, `/run/kix-files/<name>` for `materialize = true`), cleans up removed secrets, and exits.
+Secrets live in your repository as `.age` files encrypted to **you**. `seal` derives a per-host key from `cache/.master.age`, seals it once to each host's key (`cache/<host>/.key.kix`), and encrypts each secret into `cache/<host>/<id>.kix` alongside `.index.json`. At boot and on `switch`, `kix-sync` unlocks the host key once, decrypts changed secrets onto `noswap,noexec` tmpfs (`/run/credstore/<id>` for `LoadCredential=`, `/run/kix-files/<name>` for `materialize = true`), cleans up removed secrets, and exits.
 
-No backward compatibility with older cache formats or legacy keys (SSH, classic X25519, `age1tag1`), and no support for secrets needed before `local-fs.target` (such as `hashedPasswordFile`).
+Does not accept SSH, classic X25519, or `age1tag1` keys, and does not support secrets needed before `local-fs.target` (such as `hashedPasswordFile`).
 
 ## Requires
 

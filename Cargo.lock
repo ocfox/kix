@@ -866,7 +866,7 @@ dependencies = [
 
 [[package]]
 name = "kix"
-version = "3.0.0"
+version = "0.1.0"
 dependencies = [
  "age",
  "anyhow",
@@ -881,7 +881,7 @@ dependencies = [
 
 [[package]]
 name = "kix-format"
-version = "3.0.0"
+version = "0.1.0"
 dependencies = [
  "bech32",
  "chacha20poly1305",
@@ -897,7 +897,7 @@ dependencies = [
 
 [[package]]
 name = "kix-sync"
-version = "3.0.0"
+version = "0.1.0"
 dependencies = [
  "age",
  "getrandom",
