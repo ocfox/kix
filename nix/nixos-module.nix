@@ -22,16 +22,30 @@ let
   cacheEntries =
     if cfg.internal.cacheRoot == null then { } else builtins.readDir cfg.internal.cacheInStore;
 
+  # Build the `<id> -> <digest>` index once (O(N)) instead of scanning
+  # `cacheEntries` on every `digestFor` call (O(N^2)).
+  cacheIndex = lib.foldl' (
+    acc: name:
+    let
+      parts = builtins.match "(.+)-([0-9a-f]{64})" name;
+    in
+    if parts == null then
+      acc
+    else
+      let
+        id = builtins.elemAt parts 0;
+        digest = builtins.elemAt parts 1;
+      in
+      # Mark duplicate entries as `null` so `digestFor` returns "" until sealed.
+      acc // { ${id} = if acc ? ${id} then null else digest; }
+  ) { } (lib.attrNames cacheEntries);
+
   digestFor =
     id:
     let
-      prefix = "${id}-";
-      matches = lib.filter (
-        name:
-        lib.hasPrefix prefix name && builtins.match "[0-9a-f]{64}" (lib.removePrefix prefix name) != null
-      ) (lib.attrNames cacheEntries);
+      d = cacheIndex.${id} or null;
     in
-    if lib.length matches == 1 then lib.removePrefix prefix (builtins.head matches) else "";
+    if d == null then "" else d;
 
   # Secrets explicitly declared with `materialize = true`.
   materializedSecrets = lib.filterAttrs (_: s: s.materialize) cfg.secrets;
@@ -445,7 +459,7 @@ in
           what = "tmpfs";
           where = cfg.credstoreDir;
           type = "tmpfs";
-          options = "noswap,size=${cfg.filesTmpfsSize},mode=0700,nosuid,nodev";
+          options = "noswap,noexec,size=${cfg.filesTmpfsSize},mode=0700,nosuid,nodev";
           wantedBy = [ "local-fs.target" ];
           before = [ "local-fs.target" ];
           unitConfig.DefaultDependencies = "no";
@@ -455,7 +469,7 @@ in
           what = "tmpfs";
           where = cfg.filesDir;
           type = "tmpfs";
-          options = "noswap,size=${cfg.filesTmpfsSize},mode=0751,nosuid,nodev";
+          options = "noswap,noexec,size=${cfg.filesTmpfsSize},mode=0751,nosuid,nodev";
           wantedBy = [ "local-fs.target" ];
           before = [ "local-fs.target" ];
           unitConfig.DefaultDependencies = "no";
@@ -502,10 +516,15 @@ in
 
           # Hardening: only reads hostKeys and writes sealed secrets to tmpfs.
           NoNewPrivileges = true;
+          LimitCORE = 0;
+          UMask = "0077";
           PrivateTmp = true;
           PrivateNetwork = true;
           ProtectSystem = "strict";
           ProtectHome = true;
+          ProtectClock = true;
+          ProtectHostname = true;
+          ProtectKernelLogs = true;
           ProtectControlGroups = true;
           ProtectKernelTunables = true;
           ProtectKernelModules = true;
@@ -515,6 +534,7 @@ in
           RestrictSUIDSGID = true;
           LockPersonality = true;
           RestrictRealtime = true;
+          SystemCallArchitectures = "native";
           RestrictAddressFamilies = [ "AF_UNIX" ];
           ReadWritePaths = [
             "/run/kix"
@@ -522,7 +542,6 @@ in
           ]
           ++ lib.optional hasMaterialized cfg.filesDir;
           CapabilityBoundingSet = lib.optionals hasNonRootMaterialized [ "CAP_CHOWN" ];
-          AmbientCapabilities = lib.optionals hasNonRootMaterialized [ "CAP_CHOWN" ];
         };
       };
     };
