@@ -153,6 +153,15 @@ in
         )
       );
 
+      # Lazy per-host manifests so `kix-seal --host <name>` never evaluates
+      # unrelated NixOS configurations.
+      hostManifests = lib.mapAttrs (
+        name: node:
+        pkgs.writeText "kix-manifest-${name}.json" (
+          builtins.toJSON (repoManifest // { profiles = [ node.config.kix.internal.adminProfileFile ]; })
+        )
+      ) cfg.nodes;
+
       # Without `profiles`, so writing a secret never evaluates a single host.
       # A secret you have declared but not yet created would otherwise fail the
       # eval of the very command that creates it.
@@ -172,9 +181,31 @@ in
       seal = pkgs.writeShellApplication {
         name = "kix-seal";
         runtimeInputs = [ pkgs.git ];
-        passthru.manifest = sealManifest;
+        passthru = {
+          manifest = sealManifest;
+          inherit hostManifests;
+        };
         text = ''
           ${enterFlake}
+          target_host=""
+          host_count=0
+          expect_host=0
+          for arg in "$@"; do
+            if [ "$expect_host" -eq 1 ]; then
+              target_host="$arg"
+              host_count=$((host_count + 1))
+              expect_host=0
+            elif [ "$arg" = "--host" ]; then
+              expect_host=1
+            elif [[ "$arg" == --host=* ]]; then
+              target_host="''${arg#--host=}"
+              host_count=$((host_count + 1))
+            fi
+          done
+          if [ "$host_count" -eq 1 ] && [ -n "$target_host" ]; then
+            manifest="$(nix build --no-link --print-out-paths ".#kix-seal.hostManifests.$target_host")"
+            exec ${lib.getExe kix} seal --manifest "$manifest" "$@"
+          fi
           exec ${lib.getExe kix} seal --manifest ${sealManifest} "$@"
         '';
       };

@@ -18,34 +18,15 @@ let
   cfg = config.kix;
   users = config.users.users;
 
-  # Cache filenames have the shape `<id>-<64-char SHA-256 hex>`.
-  cacheEntries =
-    if cfg.internal.cacheRoot == null then { } else builtins.readDir cfg.internal.cacheInStore;
-
-  # Build the `<id> -> <digest>` index once (O(N)) instead of scanning
-  # `cacheEntries` on every `digestFor` call (O(N^2)).
-  cacheIndex = lib.foldl' (
-    acc: name:
-    let
-      parts = builtins.match "(.+)-([0-9a-f]{64})" name;
-    in
-    if parts == null then
-      acc
+  # Read the public v3 index once (O(1) lookup for digests and pure-Nix seal verification).
+  cacheIndexPath = "${cfg.internal.cacheInStore}/.index.json";
+  cacheIndex =
+    if cfg.internal.cacheRoot != null && builtins.pathExists cacheIndexPath then
+      builtins.fromJSON (readFile cacheIndexPath)
     else
-      let
-        id = builtins.elemAt parts 0;
-        digest = builtins.elemAt parts 1;
-      in
-      # Mark duplicate entries as `null` so `digestFor` returns "" until sealed.
-      acc // { ${id} = if acc ? ${id} then null else digest; }
-  ) { } (lib.attrNames cacheEntries);
+      null;
 
-  digestFor =
-    id:
-    let
-      d = cacheIndex.${id} or null;
-    in
-    if d == null then "" else d;
+  digestFor = id: cacheIndex.secrets.${id}.digest or "";
 
   # Secrets explicitly declared with `materialize = true`.
   materializedSecrets = lib.filterAttrs (_: s: s.materialize) cfg.secrets;
@@ -422,10 +403,36 @@ in
   config =
     let
       profileFile = cfg.internal.profileFile;
+      hostPubkeySha = builtins.hashString "sha256" (lib.trim cfg.hostPubkey);
+      cacheReady =
+        cacheIndex != null
+        && (cacheIndex.version or null) == 3
+        && (cacheIndex.hostPubkeySha256 or "") == hostPubkeySha;
 
-      checkSealed =
-        pkgs.runCommandLocal "kix-seal-check-${config.networking.hostName}" { }
-          "${lib.getExe cfg.package} check --profile ${cfg.internal.adminProfileFile} > $out";
+      sealAssertionsFor =
+        id:
+        let
+          srcFile = cfg.internal.adminProfile.secrets.${id}.file;
+          srcExists = builtins.pathExists srcFile;
+          expectedSrc = cacheIndex.secrets.${id}.src or "";
+          blobExists = builtins.pathExists "${cfg.internal.cacheInStore}/${id}.kix";
+        in
+        if !srcExists then
+          {
+            assertion = false;
+            message = ''
+              kix: secret "${id}" is declared for host "${config.networking.hostName}" but ${toString srcFile} does not exist.
+              Run: nix run .#kix-edit -- ${id}
+            '';
+          }
+        else
+          {
+            assertion = cacheReady && blobExists && expectedSrc == builtins.hashFile "sha256" srcFile;
+            message = ''
+              kix: secret "${id}" is not sealed (or stale) for host "${config.networking.hostName}".
+              Run: nix run .#kix-seal -- --host ${config.networking.hostName}
+            '';
+          };
 
       invalidSecretIds = lib.filter (id: builtins.match "[A-Za-z0-9._-]+" id == null) allSecretIds;
     in
@@ -437,6 +444,14 @@ in
             Invalid kix secret ID "${id}": must match [A-Za-z0-9._-]+.
           '';
         }) invalidSecretIds
+        ++ lib.optional hasAnySecrets {
+          assertion = cacheReady;
+          message = ''
+            kix: v3 sealed cache is missing, outdated, or sealed for a different hostPubkey for "${config.networking.hostName}".
+            Run: nix run .#kix-seal -- --host ${config.networking.hostName}
+          '';
+        }
+        ++ lib.optionals (hasAnySecrets && cacheReady) (map sealAssertionsFor allSecretIds)
         ++ lib.optional hasNonRootMaterialized {
           assertion = config.systemd.sysusers.enable || config.services.userborn.enable;
           message = "Non-root `materialize = true` kix secrets require `systemd.sysusers` or `services.userborn`.";
@@ -451,7 +466,8 @@ in
           '';
         }) (lib.attrNames duplicateFileNames);
 
-      system.checks = lib.optional hasAnySecrets checkSealed;
+      # Pure-Nix seal verification runs directly in `assertions` above via
+      # `builtins.hashFile "sha256"` (zero check derivation, zero adminProfile build).
 
       # Declarative noswap tmpfs mounts (Linux >= 6.4):
       # - credstoreDir (0700 root:root) backs native `LoadCredential=` consumers.
