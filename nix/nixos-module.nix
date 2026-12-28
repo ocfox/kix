@@ -223,7 +223,14 @@ in
         type = types.package;
         default = pkgs.callPackage ./package.nix { };
         defaultText = literalMD "`kix` built from this flake's source with your own nixpkgs";
-        description = "The kix package used at build and runtime.";
+        description = "The kix admin CLI package.";
+      };
+
+      syncPackage = mkOption {
+        type = types.package;
+        default = pkgs.callPackage ./kix-sync.nix { withPlugins = cfg.plugins != [ ]; };
+        defaultText = literalMD "`kix-sync` (minimal PQ-only host runtime, or `kix-sync-plugins` when `kix.plugins != []`)";
+        description = "The host runtime binary executed by `kix.service`.";
       };
 
       hostPubkey = mkOption {
@@ -354,8 +361,26 @@ in
           internal = true;
           readOnly = true;
           type = types.package;
-          default = pkgs.writeText "kix-profile-${config.networking.hostName}.json" (
-            builtins.toJSON cfg.internal.profile
+          default = pkgs.writeText "kix-profile-${config.networking.hostName}.tsv" (
+            lib.concatStringsSep "\n" (
+              [
+                "H\t${config.networking.hostName}\t${
+                  toString (cacheIndex.epoch or 1)
+                }\t${cfg.internal.cacheInStore}"
+              ]
+              ++ map (k: "K\t${k.path}") cfg.hostKeys
+              ++ map (
+                id:
+                let
+                  s = hostSecretById id;
+                  d = digestFor id;
+                  cred = if s.credential then "1" else "0";
+                  mat = if s.materialize then "1" else "0";
+                in
+                "S\t${id}\t${d}\t${cred}\t${mat}\t${s.mode}\t${s.owner}\t${s.group}\t${s.path}"
+              ) allSecretIds
+            )
+            + "\n"
           );
         };
 
@@ -524,14 +549,13 @@ in
           RuntimeDirectoryMode = "0700";
           RuntimeDirectoryPreserve = "yes";
           ExecStart = lib.concatStringsSep " " [
-            (lib.getExe cfg.package)
-            "sync"
+            (lib.getExe cfg.syncPackage)
             "--profile"
             profileFile
             "--credstore-dir"
             (lib.escapeShellArg cfg.credstoreDir)
             "--state-file"
-            "/run/kix/synced.json"
+            "/run/kix/synced"
           ];
 
           # Hardening: only reads hostKeys and writes sealed secrets to tmpfs.

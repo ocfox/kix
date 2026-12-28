@@ -83,7 +83,7 @@ runCommand "kix-rotate-plugin-identity"
     kix seal --manifest manifest.json
     grep -q '^identity plugin:kixtest:' cache/.recipients
     test -f cache/.master.age
-    test -f cache/machine/.key.age
+    test -f cache/machine/.key.kix
     test -f cache/machine/test.kix
     test -f cache/machine/.index.json
     orig_digest="$(jq -r '.secrets.test.digest' cache/machine/.index.json)"

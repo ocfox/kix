@@ -37,6 +37,8 @@
             packages = rec {
               default = pkgs.callPackage ./nix/package.nix { };
               kix = default;
+              kix-sync = pkgs.callPackage ./nix/kix-sync.nix { };
+              kix-sync-plugins = pkgs.callPackage ./nix/kix-sync.nix { withPlugins = true; };
             };
 
             apps.default = {
@@ -78,6 +80,8 @@
 
           overlays.default = final: _prev: {
             kix = final.callPackage ./nix/package.nix { };
+            kix-sync = final.callPackage ./nix/kix-sync.nix { };
+            kix-sync-plugins = final.callPackage ./nix/kix-sync.nix { withPlugins = true; };
           };
 
           nixosModules = rec {

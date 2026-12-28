@@ -6,13 +6,14 @@
 
 rustPlatform.buildRustPackage {
   pname = "kix";
-  version = "2.0.3";
+  version = "3.0.0";
 
   src = lib.fileset.toSource {
     root = ../.;
     fileset = lib.fileset.unions [
       ../Cargo.toml
       ../Cargo.lock
+      ../crates
       ../src
       ../tests/fixtures/id.txt
       ../tests/fixtures/test.age
@@ -21,6 +22,13 @@ rustPlatform.buildRustPackage {
   };
 
   cargoLock.lockFile = ../Cargo.lock;
+  cargoBuildFlags = [
+    "--package"
+    "kix"
+  ];
+  cargoTestFlags = [
+    "--workspace"
+  ];
 
   nativeBuildInputs = [
     pkg-config
