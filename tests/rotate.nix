@@ -5,6 +5,7 @@
   lib,
   runCommand,
   buildGoModule,
+  jq,
   kix,
 }:
 let
@@ -27,6 +28,7 @@ runCommand "kix-rotate-plugin-identity"
     nativeBuildInputs = [
       kix
       plugin
+      jq
     ];
   }
   ''
@@ -76,10 +78,16 @@ runCommand "kix-rotate-plugin-identity"
     }
     EOF
 
-    echo "--- first seal records the identity"
+    echo "--- first seal records the identity and creates v3 single-KEM cache"
     manifest idA.txt
     kix seal --manifest manifest.json
     grep -q '^identity plugin:kixtest:' cache/.recipients
+    test -f cache/.master.age
+    test -f cache/machine/.key.age
+    test -f cache/machine/test.kix
+    test -f cache/machine/.index.json
+    orig_digest="$(jq -r '.secrets.test.digest' cache/machine/.index.json)"
+    orig_blob_hash="$(sha256sum cache/machine/test.kix | awk '{print $1}')"
 
     echo "--- rotating without --old-identity is refused"
     manifest idB.txt
@@ -89,8 +97,10 @@ runCommand "kix-rotate-plugin-identity"
     fi
     grep -q -- '--old-identity' rotate.err
 
-    echo "--- rotating with --old-identity re-encrypts the source"
+    echo "--- rotating with --old-identity re-encrypts source + .master.age, keeps host blob & digest stable"
     kix seal --manifest manifest.json --old-identity idA.txt
+    [ "$(jq -r '.secrets.test.digest' cache/machine/.index.json)" = "$orig_digest" ]
+    [ "$(sha256sum cache/machine/test.kix | awk '{print $1}')" = "$orig_blob_hash" ]
 
     DUMP_TO=$PWD/out EDITOR=$PWD/dump kix edit -i idB.txt secrets/test.age
     [ "$(cat out)" = "${payload}" ]
@@ -106,10 +116,12 @@ runCommand "kix-rotate-plugin-identity"
       exit 1
     fi
 
-    echo "--- adding an extraRecipient re-encrypts, with no old identity needed"
+    echo "--- adding an extraRecipient re-encrypts source + .master.age, keeps host blob & digest stable"
     manifest idB.txt '"${extraRecipient}"'
     kix seal --manifest manifest.json
     grep -q '^recipient ${extraRecipient}$' cache/.recipients
+    [ "$(jq -r '.secrets.test.digest' cache/machine/.index.json)" = "$orig_digest" ]
+    [ "$(sha256sum cache/machine/test.kix | awk '{print $1}')" = "$orig_blob_hash" ]
 
     DUMP_TO=$PWD/extra EDITOR=$PWD/dump kix edit -i ${extraIdentity} secrets/test.age
     [ "$(cat extra)" = "${payload}" ]

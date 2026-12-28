@@ -66,15 +66,20 @@ Wire `kix` into your `flake-parts` flake and import `config.flake.kix.nixosModul
 
 ## Architecture
 
-1. **Source secrets** (`flake.kix.secretsDir`, committed): `.age` files encrypted to your admin identity plus `flake.kix.extraRecipients`.
-2. **Sealed cache** (`flake.kix.cache/<host>/<id>-<sha256>`, committed): `kix-seal` decrypts each distinct source secret once and re-encrypts it for each host in parallel.
-3. **Runtime delivery**:
-   - `kix.service` (`oneshot`, `RemainAfterExit=true`) runs before `sysinit.target` and `sysinit-reactivation.target`, decrypts sealed secrets in memory, and atomically writes them onto declaratively mounted `noswap` tmpfs:
-     - `kix.credstoreDir` (`/run/credstore`, `0700 root:root`) for native `LoadCredential=` consumers.
+1. **Source secrets** (`flake.kix.secretsDir`, committed): standard `.age` files encrypted to your admin identity plus `flake.kix.extraRecipients`.
+2. **Sealed cache v3** (`flake.kix.cache`, committed, no v2 compatibility):
+   - `.master.age`: wraps a 32-byte repo key `K_repo` to `identity + extraRecipients`.
+   - `<host>/.key.age`: single PQ/plugin `age` envelope wrapping `epoch || k_host` (derived via `HKDF-SHA256(K_repo, host || epoch)`).
+   - `<host>/<id>.kix`: `KIX3 | epoch(4) | nonce(24) | XChaCha20-Poly1305(pt, k_i, AAD) | tag(16)` — **48 B overhead** instead of ~1.5 KB PQ headers.
+   - `<host>/.index.json`: public `{ version, epoch, hostPubkeySha256, secrets: { <id>: { src, digest } } }` where `src = sha256(source_ct)` and `digest = HMAC-SHA256(k_commit, host || id || pt)`.
+3. **Zero-derivation build gate**: Nix `assertions` verify `.index.json` and every secret's `src` directly via `builtins.hashFile "sha256"` — no `kix-seal-check` derivation and no `adminProfile` built on hosts.
+4. **Runtime delivery**:
+   - `kix.service` (`oneshot`, `RemainAfterExit=true`) locks process memory (`PR_SET_DUMPABLE=0`, best-effort `mlockall`, `MADV_DONTDUMP`), decrypts `.key.age` at most once per sync (0 times if nothing changed), decrypts only dirty `.kix` blobs in memory, and atomically writes them onto declaratively mounted `noswap,noexec` tmpfs:
+     - `kix.credstoreDir` (`/run/credstore`, `0700 root:root`) only for secrets referenced by `kixCredentials`.
      - `kix.filesDir` (`/run/kix-files`, `0751 root:root`, mounted only when any secret sets `materialize = true`) for filesystem-path or non-root user consumers.
-   - Tracks managed output paths in `/run/kix/synced.json` so removed secrets are deleted cleanly on `switch` without touching files owned by other tools.
+   - Tracks `{ digest, mode, owner, group }` per output path in `/run/kix/synced.json` so `switch` skips unchanged secrets and deletes removed ones cleanly.
+   - Rotating `flake.kix.identity` or changing `extraRecipients` re-wraps `.master.age` and source `.age` files while keeping `K_repo`, host `.kix` blobs, and public `digest` values stable (**zero spurious service restarts**).
    - No resident daemon or `AF_UNIX` sockets; exits immediately after syncing.
-4. **Build gate**: `system.checks` runs `kix check` against `adminProfile` so unsealed secrets fail the build without leaking source `.age` paths into the host closure.
 
 ## Keys & Plugins
 
@@ -200,9 +205,10 @@ Global flag: `--non-interactive` fails immediately instead of prompting for PINs
   - Without `--stdin`, decrypts into `$XDG_RUNTIME_DIR` or `/dev/shm` and opens `$VISUAL` (falling back to `$EDITOR`, then `vim`).
   - With `--stdin`, reads plaintext from stdin and writes atomically without an editor or temp file.
   - With `--seal`, requires running inside the flake's git repo with `nix` on `PATH`; changes directory to the flake root (so relative paths resolve against it), lazily builds `.#kix-seal.manifest`, and seals from memory after saving.
-- **`kix-seal [--host <name>]... [--old-identity <path>]`**
-  - Full seal refreshes source files if `extraRecipients` or `identity` changed, cleans stale cache entries, decrypts each distinct secret once, and seals per host in parallel.
-  - `--host <name>` seals only the specified host(s) and skips global recipient refresh.
+- **`kix-seal [--host <name>]... [--rekey] [--old-identity <path>]`**
+  - Full seal refreshes source files and `.master.age` if `extraRecipients` or `identity` changed (preserving `K_repo`, host `.kix` blobs, and public `digest` values), cleans stale cache entries, decrypts each distinct secret once, and seals per host.
+  - `--host <name>` lazily evaluates only that host's manifest when passed once, and skips global recipient refresh.
+  - `--rekey` bumps the host epoch, derives a fresh `k_host`, re-wraps `.key.age`, and re-encrypts all `.kix` blobs for the target host(s) (use after host key compromise).
 - **`kix-status [--host <name>]... [--json]`**
   - Strictly read-only: reads no private keys and no plaintext. Reports `sealed`, `needs_seal`, or `missing_source` per `(host, secret)`.
 
