@@ -66,10 +66,8 @@ pub fn run_edit(opts: EditOptions<'_>) -> Result<()> {
         write_file_atomic(&target, &encrypted, 0o644)?;
         eprintln!("kix: wrote encrypted file {}", target.display());
         if opts.seal_after {
-            let mp = opts
-                .manifest_path
-                .ok_or_else(|| anyhow::anyhow!("--seal requires --manifest"))?;
-            crate::seal::seal_in_memory(mp, &target, &encrypted, &plain, opts.non_interactive)?;
+            let mp = resolve_seal_manifest(opts.manifest_path)?;
+            crate::seal::seal_in_memory(&mp, &target, &encrypted, &plain, opts.non_interactive)?;
         }
         return Ok(());
     }
@@ -140,12 +138,46 @@ pub fn run_edit(opts: EditOptions<'_>) -> Result<()> {
     }
 
     if opts.seal_after {
-        let mp = opts
-            .manifest_path
-            .ok_or_else(|| anyhow::anyhow!("--seal requires --manifest"))?;
-        crate::seal::seal_in_memory(mp, &target, &encrypted, &edited, opts.non_interactive)?;
+        let mp = resolve_seal_manifest(opts.manifest_path)?;
+        crate::seal::seal_in_memory(&mp, &target, &encrypted, &edited, opts.non_interactive)?;
     }
     Ok(())
+}
+
+/// Returns the manifest path as-is when it already carries host profiles, or
+/// lazily builds `.#kix-seal.manifest` after the secret has actually changed.
+fn resolve_seal_manifest(manifest_path: Option<&str>) -> Result<String> {
+    let mp = manifest_path.ok_or_else(|| anyhow::anyhow!("--seal requires --manifest"))?;
+    let manifest = Manifest::load(mp)?;
+    if !manifest.profiles.is_empty() {
+        return Ok(mp.to_owned());
+    }
+    eprintln!("kix: evaluating host profiles...");
+    let out = Command::new("nix")
+        .args([
+            "build",
+            "--no-link",
+            "--print-out-paths",
+            ".#kix-seal.manifest",
+        ])
+        .output()
+        .context("running `nix build .#kix-seal.manifest`")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!(
+            "failed to build .#kix-seal.manifest ({}): {}",
+            out.status,
+            stderr.trim()
+        );
+    }
+    let path = String::from_utf8(out.stdout)
+        .context("decoding manifest store path")?
+        .trim()
+        .to_owned();
+    if path.is_empty() {
+        bail!("`nix build .#kix-seal.manifest` produced no output path");
+    }
+    Ok(path)
 }
 
 fn load_write_context(

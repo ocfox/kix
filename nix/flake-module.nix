@@ -190,9 +190,8 @@ in
 
       # Resolves bare secret names in Rust via --secrets-dir when inside the git
       # repo; supports piped stdin directly. When --seal is passed (before --),
-      # lazily builds kix-seal.manifest and hands it to `kix edit --seal` so
-      # sealing happens in memory without a second hardware token touch or
-      # forcing node evaluation on plain `kix-edit`.
+      # `kix edit --seal` defers building `.#kix-seal.manifest` until after a
+      # change is actually saved, then seals in memory without a second token touch.
       edit = pkgs.writeShellApplication {
         name = "kix-edit";
         runtimeInputs = [ pkgs.git ];
@@ -229,8 +228,7 @@ in
               exit 1
             fi
             cd "$root"
-            manifest="$(nix build --no-link --print-out-paths ".#kix-seal.manifest")"
-            exec ${lib.getExe kix} edit --manifest "$manifest" --seal "''${dir_args[@]}" "''${args[@]}"
+            exec ${lib.getExe kix} edit --manifest ${editManifest} --seal "''${dir_args[@]}" "''${args[@]}"
           fi
 
           exec ${lib.getExe kix} edit --manifest ${editManifest} "''${dir_args[@]}" "''${args[@]}"
