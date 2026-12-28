@@ -522,6 +522,7 @@ in
           # Hardening: only reads hostKeys and writes sealed secrets to tmpfs.
           NoNewPrivileges = true;
           LimitCORE = 0;
+          LimitMEMLOCK = "64M";
           UMask = "0077";
           PrivateTmp = true;
           PrivateNetwork = true;

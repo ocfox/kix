@@ -35,6 +35,7 @@ struct Target {
 /// explicit `secret.path` destinations when `materialize = true`), skipping
 /// unchanged entries and removing stale files previously managed by `kix`.
 pub fn run_sync(profile_path: &str, credstore_dir: &str, state_file: &str) -> Result<()> {
+    crate::mem::harden_process();
     let profile = Profile::load(profile_path)?;
     let cred_dir = Path::new(credstore_dir);
     let has_credentials = profile.secrets.values().any(|s| s.credential);
@@ -121,6 +122,7 @@ pub fn run_sync(profile_path: &str, credstore_dir: &str, state_file: &str) -> Re
         let encrypted =
             fs::read(&enc_path).with_context(|| format!("reading cache entry {enc_path:?}"))?;
         let plaintext = decrypt_with_identities(&encrypted, identities, &profile, id)?;
+        crate::mem::mark_dontdump(&plaintext);
 
         for (t, need_write) in targets.into_iter().zip(dirty) {
             if need_write {

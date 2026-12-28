@@ -260,6 +260,7 @@ fn parse_encrypted_identity_file(
 pub fn parse_host_key_identities(path: &Path) -> Result<Vec<Box<dyn Identity + Send + Sync>>> {
     let data =
         Zeroizing::new(fs::read(path).with_context(|| format!("reading host key {path:?}"))?);
+    crate::mem::mark_dontdump(&data);
     if data.starts_with(b"-----BEGIN") {
         bail!(
             "SSH host key {path:?} is not supported in kix; use age-keygen -pq or age-plugin-tpm"

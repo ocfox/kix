@@ -3,6 +3,7 @@ mod config;
 mod crypto;
 mod edit;
 mod materialize;
+mod mem;
 mod recipients;
 mod seal;
 mod status;
